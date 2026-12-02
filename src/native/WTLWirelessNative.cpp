@@ -6,6 +6,7 @@
 #include "WTLWirelessNative.hpp"
 #define MTK_NATIVE_VERSION "0.15.5"   // also Info.plist (build.sh checks they match)
 #include "WTLWirelessNativeIf.hpp"
+#include "WTLWirelessAWDLIf.hpp"
 #include "MtkNativeAbi.hpp"
 #include "MtkNativeTrace.hpp"
 #include "MtkAbiCompat.h"
@@ -27,7 +28,21 @@ inline void rel(void *o) { if (o) ((OSObject *)o)->release(); }
 
 // Requests the controller or the interface answer with a handler whose layout was read from Apple's driver. Everything else is
 // refused with ENOTSUP, which userland treats as "not supported" and carries on (the reference's call recorder proved it).
-bool commandAllowed(int cmd) {
+bool commandAllowed(int cmd, bool awdl) {
+    if (awdl) {
+        switch (cmd) {
+        case 94: case 95: case 96: case 97:           // VIRTUAL_IF_CREATE/DELETE/ROLE/PARENT
+        case 116: case 117: case 118:                 // AWDL_SYNC_PARAMS/ENABLED/EXTENSION
+        case 122: case 125: case 126: case 129:       // ELECTION_ID/BSSID/METRIC/CHAN_SEQ
+        case 132: case 134: case 135: case 136:       // MASTER_CH/SYNC_STATE/RSSI_THRESH/PRESENCE
+        case 143: case 149: case 151: case 155:       // PEER_CACHE_CTRL/OOB_REQ/TEMPLATE/ELECTION_PARAMS
+        case 164: case 205: case 208:                 // PEER_TRAFFIC_REG/SEC_MASTER_CH/AF_TX_MODE
+        case 225: case 229:                           // OOB_AUTO_REQUEST/AWDL_ADVERTISERS
+            return true;
+        default:
+            break;
+        }
+    }
     switch (cmd) {
     case 0x2b: case 0x2c:                                   // DRIVER_VERSION, HARDWARE_VERSION (updateStaticProperties)
     case 0x0c: case 0x13: case 0x33:                        // CARD_CAPABILITIES, POWER, COUNTRY_CODE
@@ -216,6 +231,16 @@ bool WTLWirelessNative::start(IOService *provider) {
     }
     const uint32_t opsVer = ops6 ? 6u : ops5 ? 5u : ops4 ? 4u : 3u;
     nativeTrace(this, "ctl:core ops v%u", opsVer);
+    {
+        void *awdlCore = nullptr;
+        if (provider &&
+            provider->callPlatformFunction(MTK_CORE_OPS_AWDL, false, (void *)&awdlOps, &awdlCore, nullptr, nullptr) == kIOReturnSuccess &&
+            awdlOps && awdlCore == core && awdlOps->version == MTK_CORE_AWDL_VER && awdlOps->size >= sizeof(mtk_awdl_ops)) {
+            nativeTrace(this, "ctl:awdl core ops v%u", awdlOps->version);
+        } else {
+            awdlOps = nullptr;
+        }
+    }
     // what the chip is: from a v6 core, else what every older core drives (MT7925, two streams, 2.4 and 5 GHz, 80 MHz)
     bzero(&chipInfo, sizeof(chipInfo));
     chipInfo.size = sizeof(chipInfo);
@@ -266,6 +291,12 @@ bool WTLWirelessNative::start(IOService *provider) {
     nativeTrace(this, "ctl:media auto=%u", mediaOK);
     setProperty("MtkNativeVersion", MTK_NATIVE_VERSION);
     setProperty("MtkNativeAbiGeneration", MTK_ABI_GENERATION);
+    uint32_t wantAwdl = 2;
+    PE_parse_boot_argn("mtkawdl", &wantAwdl, sizeof(wantAwdl));
+    awdlMode = wantAwdl;
+    clock_get_uptime(&startUptimeNs);
+    absolutetime_to_nanoseconds(startUptimeNs, &startUptimeNs);
+    setProperty("MtkAwdlMode", (uint64_t)awdlMode, 32);
     registerService();
     OSBoolean *withIf = OSDynamicCast(OSBoolean, getProperty("MtkNativeInterface"));
     uint32_t wantIf = withIf && withIf->isTrue();
@@ -334,11 +365,83 @@ bool WTLWirelessNative::makeInterface() {
 }
 
 void WTLWirelessNative::dropInterface() {
+    if (awdlIface) {
+        IO80211VirtualInterface *a = awdlIface;
+        awdlIface = nullptr;
+        detachVirtualInterface(a, true);
+        a->release();
+    }
     if (!iface) return;
     WTLWirelessNativeIf *ifc = iface;
     iface = nullptr;
     detachInterface(ifc, false);
     ifc->release();
+}
+
+IO80211VirtualInterface *WTLWirelessNative::createVirtualInterface(ether_addr *address, uint32_t role) {
+    // APPLE80211_VIF_AWDL == 6 on macOS 13+
+    if (awdlMode >= 2 && role == 6 && address) {
+        setProperty("MtkAwdlFactoryStage", "entered");
+        WTLWirelessAWDLIf *a = OSTypeAlloc(WTLWirelessAWDLIf);
+        if (!a) {
+            setProperty("MtkAwdlFactoryStage", "alloc-failed");
+            return nullptr;
+        }
+        if (!a->init(this, address, role, "awdl")) {
+            setProperty("MtkAwdlFactoryStage", "init-failed");
+            a->release();
+            return nullptr;
+        }
+        setProperty("MtkAwdlFactoryStage", "initialized");
+        return a;
+    }
+    return super::createVirtualInterface(address, role);
+}
+
+IOReturn WTLWirelessNative::createAwdlInterface(apple80211_virt_if_create_data *data) {
+    setProperty("MtkAwdlCreateCalls", (uint64_t)(++awdlCreateCalls), 32);
+    if (!data) return kIOReturnBadArgument;
+    const uint8_t *b = (const uint8_t *)data;
+    uint32_t role = 0;
+    memcpy(&role, b + 12, sizeof(role));
+    setProperty("MtkAwdlCreateRole", (uint64_t)role, 32);
+    if (awdlMode < 2 || role != 6)
+        return kIOReturnUnsupported;
+    if (awdlIface)
+        return kIOReturnSuccess;
+    uint64_t nowAbs = 0, nowNs = 0;
+    clock_get_uptime(&nowAbs);
+    absolutetime_to_nanoseconds(nowAbs, &nowNs);
+    if (nowNs - startUptimeNs < 15ULL * 1000000000ULL) {
+        setProperty("MtkAwdlDefer", (uint64_t)((nowNs - startUptimeNs) / 1000000000ULL), 32);
+        return kIOReturnNotReady;
+    }
+    IOLog("WTLWirelessAWDL: createAwdlInterface begin (call %u)\n", awdlCreateCalls);
+    ether_addr addr = {};
+    memcpy(&addr, b + 4, 6);
+    if (addr.octet[0] == 0 && addr.octet[1] == 0 && addr.octet[2] == 0 &&
+        addr.octet[3] == 0 && addr.octet[4] == 0 && addr.octet[5] == 0) {
+        memcpy(&addr, mac, 6);
+        addr.octet[0] ^= 0x02;
+    }
+    IOLog("WTLWirelessAWDL: calling attachVirtualInterface\n");
+    if (!attachVirtualInterface(&awdlIface, &addr, role, false) || !awdlIface) {
+        setProperty("MtkAwdlCreateErr", "attach-failed");
+        IOLog("WTLWirelessAWDL: attachVirtualInterface failed\n");
+        return kIOReturnError;
+    }
+    IOLog("WTLWirelessAWDL: calling initializeNetwork\n");
+    IOReturn r = static_cast<WTLWirelessAWDLIf *>(awdlIface)->initializeNetwork(this, (IOWorkLoop *)getWorkQueue(), addr);
+    IOLog("WTLWirelessAWDL: initializeNetwork returned 0x%x\n", r);
+    if (r != kIOReturnSuccess) {
+        awdlIface->detach(this);
+        awdlIface->release();
+        awdlIface = nullptr;
+        setProperty("MtkAwdlCreateErr", (uint64_t)(uint32_t)r, 32);
+        return r;
+    }
+    setProperty("MtkAwdlCreateErr", (uint64_t)0, 32);
+    return kIOReturnSuccess;
 }
 
 void WTLWirelessNative::stop(IOService *provider) {
@@ -408,7 +511,7 @@ IOReturn WTLWirelessNative::newUserClient(task_t task, void *securityID, UInt32 
 
 int WTLWirelessNative::isCommandProhibited(int cmd) {
     nativeCall(this, 'I', (uint32_t)cmd);
-    if (commandAllowed(cmd)) return 0;
+    if (commandAllowed(cmd, awdlMode != 0)) return 0;
     if ((++rejected & 63) == 1) setProperty("MtkNativeRejected", (uint64_t)rejected, 32);
     return kProhibited;
 }
@@ -459,6 +562,10 @@ IOReturn WTLWirelessNative::getCARD_CAPABILITIES(IO80211SkywalkInterface *, appl
     d[0x05] = 0xe6;
     d[0x06] = 0x61 | 0x10 | 0x02;
     d[0x07] = 0x04;
+    if (awdlMode != 0) {
+        d[0x07] |= 0x20;       // dual-band 2.4+5 GHz for configureValidAWDLChannels
+        d[0x08] |= 0x01;       // AWDL capability checked by Tahoe wifip2pd
+    }
     d[0x09] = 0x40 | 0x01;
     d[0x0a] = 0x04;
     d[0x0c] = 0x01;

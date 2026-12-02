@@ -86,14 +86,14 @@ void WTLWireless::txSweep() {
 // rate 0 = no FIXED_RATE (firmware rate control from STA_REC_RA); protect = TXD3 PROTECT_FRAME (hardware CCMP
 // with the installed key, the frame carries FC Protected)
 void WTLWireless::txQueue(uint32_t flen, uint8_t qIdx, uint8_t ftype, uint8_t stype, uint8_t rate, bool mcast, bool status,
-                      uint32_t hdrLen, uint8_t tid, bool protect) {
+                      uint32_t hdrLen, uint8_t tid, bool protect, uint16_t wcid, uint8_t omac) {
     uint16_t slot = txData.head;
     uint8_t *w = txData.bufs.va + slot * txData.bufSize;
     uint32_t pa = txData.bufs.iova + slot * txData.bufSize;
     bzero(w, 128);
     put32(w + 0, (flen + 32) | (0u << 23) | ((uint32_t)qIdx << 25));            // TX_BYTES, PKT_FMT CT, Q_IDX
-    put32(w + 4, AP_WCID | (2u << 14) | ((hdrLen / 2) << 16) | ((uint32_t)(tid & 0xf) << 21) |
-                 (rate ? 1u << 31 : 0));                                       // WLAN_IDX, HDR 802.11, HDR_INFO, TID, FIXED_RATE
+    put32(w + 4, wcid | (2u << 14) | ((hdrLen / 2) << 16) | ((uint32_t)(tid & 0xf) << 21) |
+                 ((uint32_t)(omac & 0x3f) << 25) | (rate ? 1u << 31 : 0));     // WLAN_IDX, HDR 802.11, HDR_INFO, TID, CONNAC3 OWN_MAC(30:25), FIXED_RATE
     put32(w + 8, ((uint32_t)ftype << 4) | stype);                                 // FRAME_TYPE, SUB_TYPE
     // BA_DISABLE with TX status or a fixed rate, as at the end of mt7925_mac_write_txwi; PROTECT_FRAME with a key
     put32(w + 12, (15u << 11) | (mcast ? 1u << 4 : 0) | ((status || rate) ? 1u << 28 : 0) | (protect ? 1u << 1 : 0));
@@ -208,6 +208,10 @@ void WTLWireless::rxFrame(const uint8_t *p, uint32_t len) {
             return;
         }
         bool mgmtUsed = false;                                        // for the phase 0 drop counter only
+        if (sub == 13 && flen >= 28) {
+            if (awdlCfg.enabled) awdlRxActAny++;
+            if (flen >= 40 && awdlHandleRxAction(f, flen, rxRssi(p, len, rxd1))) return;
+        }
         if (sub == 13 && flen >= 28 && f[24] == 3 && !memcmp(f + 4, mac, 6) && !memcmp(f + 16, tgtBssid, 6)) {
             baQueue(f, flen);                                         // action: block ack (ADDBA / DELBA), handled in tick
             mgmtUsed = true;
@@ -220,6 +224,9 @@ void WTLWireless::rxFrame(const uint8_t *p, uint32_t len) {
             linkLost();                                               // flags it; the tick tears the link down
         }
         if (!mgmtUsed && rxDropOn) mtk_rxdrop_note(&rxDrop, MTK_RXDROP_MGMT_UNUSED, f, flen);
+        return;
+    }
+    if (type == 2 && (f[1] & 3) == 0 && !(sub & 4) && awdlHandleRxData(f, flen, rxRssi(p, len, rxd1))) {
         return;
     }
     if (type != 2 || (f[1] & 3) != 2 || memcmp(f + 10, tgtBssid, 6) != 0) {   // data, FromDS, from our AP
@@ -301,11 +308,22 @@ void WTLWireless::addbaDecline(const uint8_t *f, uint32_t flen) {
 // TXS0 rate (mode 9:6, nss 13:10, mcs 5:0), BW 31:29, ACK errors 18:16; TXS1 power 7:0; TXS2 WCID 27:16;
 // TXS5 (format 0) tx count 29:25
 void WTLWireless::txStatus(const uint8_t *p, uint32_t len) {
+    if (len >= 32 && awdlTxsCount == 0 && awdlCfg.enabled) {
+        // Capture raw TXS header/first record even if format/offset differs on Connac3
+        for (int i = 0; i < 8; i++) awdlTxsLast[i] = le32(p + 4 * i);
+    }
     for (uint32_t o = 8; o + 32 <= len; o += 32) {
         uint32_t w[8];
         for (int i = 0; i < 8; i++) w[i] = le32(p + o + 4 * i);
+        uint32_t wcid = (w[2] >> 16) & 0xfff;
+        if (wcid != AP_WCID && awdlCfg.enabled) {
+            awdlTxsCount++;
+            if (w[0] & (7u << 16)) awdlTxsAckErr++;
+            memcpy(awdlTxsLast, w, sizeof(awdlTxsLast));
+            continue;
+        }
         if (((w[0] >> 23) & 3) > 1) continue;                     // TXS_FORMAT
-        if (((w[2] >> 16) & 0xfff) != AP_WCID) continue;
+        if (wcid != AP_WCID) continue;
         txsRecords++;
         memcpy(txsLast, w, sizeof(txsLast));
         uint32_t rate = w[0] & 0x3fff;
@@ -626,6 +644,7 @@ void WTLWireless::tick() {
     secService();
     joinService();
     scanService();
+    awdlService();
     cmService();
     frontEndService();
     stallService();
@@ -644,7 +663,7 @@ void WTLWireless::tick() {
         w6Pass = true;
         step("W6 pass: en1 passing traffic");
     }
-    if (ticks % 1000 == 0) publishW6();
+    if (ticks % 1000 == 0) { publishW6(); publishAwdl(); }
 }
 
 void WTLWireless::publishW6() {
@@ -863,6 +882,12 @@ IOReturn WTLWireless::callPlatformFunction(const OSSymbol *functionName, bool wa
     if (functionName && functionName->isEqualTo(MTK_CORE_OPS_V6)) {
         if (!param1 || !param2) return kIOReturnBadArgument;
         *(const mtk_core_ops_v6 **)param1 = &kOpsV6;
+        *(void **)param2 = this;
+        return kIOReturnSuccess;
+    }
+    if (functionName && functionName->isEqualTo(MTK_CORE_OPS_AWDL)) {
+        if (!param1 || !param2) return kIOReturnBadArgument;
+        *(const mtk_awdl_ops **)param1 = &kAwdlOps;
         *(void **)param2 = this;
         return kIOReturnSuccess;
     }

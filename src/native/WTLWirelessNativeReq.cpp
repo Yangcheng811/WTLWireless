@@ -840,6 +840,11 @@ IOReturn WTLWirelessNativeIf::getHW_ADDR(apple80211_hw_mac_address *d) {
 
 IOReturn WTLWirelessNativeIf::setDBRG_ENTROPY(apple80211_drbg_entropy *d) { nativeCall(ctl, 'S', MTK_SLOT(662, 654)); return d ? kIOReturnSuccess : kIOReturnBadArgument; }
 
+IOReturn WTLWirelessNativeIf::setVIRTUAL_IF_CREATE(apple80211_virt_if_create_data *d) {
+    nativeCall(ctl, 'S', 558);
+    return ctl ? ctl->createAwdlInterface(d) : kIOReturnNotReady;
+}
+
 // ---- everything else: generated stubs (unsupported, counted per slot) ---------------------------------------------------------
 #define MTK_IFACE_DEFS
 #include "iface_stubs.inc"

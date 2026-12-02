@@ -263,7 +263,29 @@ private:
     void txRelease(uint16_t slot);
     void txSweep();
     void txQueue(uint32_t flen, uint8_t qIdx, uint8_t ftype, uint8_t stype, uint8_t rate, bool mcast, bool status,
-                 uint32_t hdrLen = 24, uint8_t tid = 0, bool protect = false);
+                 uint32_t hdrLen = 24, uint8_t tid = 0, bool protect = false, uint16_t wcid = 1, uint8_t omac = 0);
+
+    // MtkAwdl.cpp: AWDL radio engine (ROC TDM, RX filter, raw 802.11 Action/Data TX/RX)
+    static const mtk_awdl_ops kAwdlOps;
+    static int opAwdlSetCallbacks(void *core, const mtk_awdl_callbacks *cb);
+    static IOReturn gatedAwdlSetCallbacks(OSObject *owner, void *cb, void *, void *, void *);
+    static int opAwdlSetConfig(void *core, const mtk_awdl_config *cfg);
+    static int opAwdlTxAction(void *core, const uint8_t *frame, uint32_t len, uint8_t channel);
+    static int opAwdlTxData(void *core, const uint8_t *frame, uint32_t len, uint8_t channel);
+    void awdlSetRxFilter(bool enable);
+    void awdlSetSniffer(bool enable);
+    void awdlUpdateVif();
+    void awdlUpdatePeerSta();
+    void awdlRocNoteGrant(uint8_t tok, uint8_t status);
+    void awdlRxRaw(const uint8_t *p, uint32_t len);
+    bool awdlScanRxAction(const uint8_t *p, uint32_t len);
+    bool awdlHandleRxAction(const uint8_t *f, uint32_t flen, int8_t rssi);
+    bool awdlHandleRxData(const uint8_t *f, uint32_t flen, int8_t rssi);
+    int awdlRocAcquire(uint8_t ch, uint32_t durMs);
+    void awdlRocAbort();
+    bool awdlTxRaw(const uint8_t *f, uint32_t flen, bool isAction);
+    void awdlService();
+    void publishAwdl();
     void addbaDecline(const uint8_t *f, uint32_t flen);
     void txStatus(const uint8_t *p, uint32_t len);
     void txFree(const uint8_t *p, uint32_t len);
@@ -491,6 +513,63 @@ private:
     uint32_t txInflightMax = 32;               // txCapNoBa, or txCapBa while a TX block-ack session is up
     uint32_t txCapBa = 128, txCapNoBa = 32;    // 0.11.3: settable live (kMtkUcTune); 0.11.2's 512 / 64 was slower
     uint32_t txsDelaySum = 0, txsLastSeq = 0, txsSeqSpan = 0;
+
+    // AWDL radio state (MtkAwdl.cpp)
+    mtk_awdl_callbacks awdlCb = {};
+    mtk_awdl_config awdlCfg = {};
+    bool awdlFilterRelaxed = false;
+    uint32_t awdlSavedRfcr[2] = {};
+    uint8_t awdlRocTok = 0x80;
+    bool awdlRocPending = false, awdlRocActive = false, awdlRocJustGranted = false;
+    uint8_t awdlRocCh = 0;
+    uint32_t awdlRocDurMs = 100;
+    uint32_t awdlRocNextAt = 0, awdlRocEndAt = 0, awdlRocReqAt = 0, awdlSlotIdx = 0;
+    // Peer 16-slot EAW schedule tracked from incoming peer TLV 4 + TLV 18 for aligned ROC
+    bool awdlPeerSchedValid = false;
+    uint32_t awdlPeerAnchorEaw = 0;
+    uint64_t awdlPeerEndUs = 0, awdlPeerEawUs = 65536ULL, awdlPeerHeardUs = 0;
+    uint8_t awdlPeerSlots[16] = {};
+    uint64_t awdlPeerTxReadyUs = 0;
+    bool awdlRocTxDone = false;
+    uint32_t awdlAlignHits = 0, awdlSniffCycle = 0;
+    // 1-shot multicast retry inside the same peer AW so mDNS queries never miss
+    bool awdlMcastRetryPending = false;
+    uint32_t awdlMcastRetryAt = 0;
+    uint16_t awdlMcastRetryLen = 0;
+    uint8_t awdlMcastRetryBuf[1600] = {};
+    // Latest AWDL Action frame queued by native for TX on next AWDL window
+    uint8_t awdlActBuf[1536] = {};
+    uint32_t awdlActLen = 0;
+    uint8_t awdlActCh = 0;
+    bool awdlActReady = false;
+    // Ring of outbound AWDL Data frames waiting for an AWDL window (128 slots for AirDrop bursts)
+    struct AwdlTxPkt { uint16_t len; uint8_t ch; uint8_t buf[1600]; };
+    static constexpr uint32_t kAwdlTxQ = 128;
+    AwdlTxPkt awdlTxQ[kAwdlTxQ] = {};
+    uint32_t awdlTxHead = 0, awdlTxTail = 0;
+    // AWDL telemetry counters
+    uint32_t awdlRocReqs = 0, awdlRocGrants = 0, awdlRocFails = 0;
+    uint32_t awdlTxActCount = 0, awdlTxDataCount = 0, awdlTxDropCount = 0;
+    uint32_t awdlRxActCount = 0, awdlRxDataCount = 0, awdlRxActAny = 0;
+    uint32_t awdlRxBssidHits = 0, awdlRxProbeRxd0 = 0;
+    uint16_t awdlRxProbeFc = 0, awdlRxProbeOff = 0, awdlRxProbeLen = 0;
+    uint32_t awdlRfcrVal = 0;
+    bool awdlFilterPending = false;
+    bool awdlVifPending = false, awdlVifActive = false, awdlRocUseBss0 = false;
+    bool awdlPeerStaPending = false, awdlPeerStaActive = false;
+    int awdlPeerStaRc = 0;
+    uint8_t awdlPeerStaMac[6] = {}, awdlWantPeerMac[6] = {};
+    bool awdlSnifferOn = false;
+    bool awdlSniffPending = false;
+    uint32_t awdlSniffArmAt = 0;
+    int awdlSnifferRc = 0;
+    uint32_t awdlSnifferCount = 0;
+    uint32_t awdlLastTxDataTick = 0, awdlDataWinIdx = 0;
+    uint32_t awdlTxsCount = 0, awdlTxsAckErr = 0, awdlTxsLast[8] = {};
+    int awdlVifDevRc = 0, awdlVifBssRc = 0;
+    uint8_t awdlVifMac[6] = {}, awdlVifBssid[6] = {};
+    uint8_t awdlLastPeer[6] = {};
+    int8_t awdlLastRssi = -127;
 };
 
 #endif

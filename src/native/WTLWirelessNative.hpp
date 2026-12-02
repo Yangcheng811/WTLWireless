@@ -21,6 +21,8 @@
 #include <IOKit/IOTimerEventSource.h>
 
 class WTLWirelessNativeIf;
+class WTLWirelessAWDLIf;
+struct apple80211_virt_if_create_data;
 
 class WTLWirelessNative : public IO80211Controller {
     OSDeclareDefaultStructors(WTLWirelessNative)
@@ -53,12 +55,16 @@ public:
     IOReturn setCOUNTRY_CODE(IO80211SkywalkInterface *i, apple80211_country_code_data *d) override;
     void noteApCountry(const uint8_t cc[2]);
     IOReturn setGET_DEBUG_INFO(IO80211SkywalkInterface *i, apple80211_debug_command *d) override;
+    IO80211VirtualInterface *createVirtualInterface(ether_addr *address, uint32_t role) override;
+    IOReturn createAwdlInterface(apple80211_virt_if_create_data *data);
+    bool awdlEnabled() const { return awdlMode != 0; }
 
     // for the interface
     const mtk_core_ops_v3 *coreOps() const { return ops; }
     const mtk_core_ops_v4 *coreOps4() const { return ops4; }   // null on a v3 core (0.10.0): no set_mac
     const mtk_core_ops_v5 *coreOps5() const { return ops5; }   // null before core 0.12.1: no rate details, no country
     const mtk_core_ops_v6 *coreOps6() const { return ops6; }   // null before core 0.13.0: no chip info, no channel bands
+    const mtk_awdl_ops *coreAwdlOps() const { return awdlOps; }
     const mtk_chip_info &chip() const { return chipInfo; }     // from the core, or the MT7925 values an older core implies
     void *coreHandle() const { return core; }
     IOWorkLoop *coreLoop() const { return provLoop; }
@@ -76,6 +82,7 @@ private:
     const mtk_core_ops_v4 *ops4 = nullptr;
     const mtk_core_ops_v5 *ops5 = nullptr;
     const mtk_core_ops_v6 *ops6 = nullptr;
+    const mtk_awdl_ops *awdlOps = nullptr;
     mtk_chip_info chipInfo = {};
     void *core = nullptr;
     IOWorkLoop *provLoop = nullptr;         // the core's work loop (retained)
@@ -89,6 +96,10 @@ private:
     CCFaultReporter *ccFault = nullptr;
     IO80211FaultReporter *fault = nullptr;
     WTLWirelessNativeIf *iface = nullptr;
+    IO80211VirtualInterface *awdlIface = nullptr;
+    uint32_t awdlMode = 2;
+    uint32_t awdlCreateCalls = 0;
+    uint64_t startUptimeNs = 0;
     uint8_t mac[6] = {};
     uint32_t powerState = 0;                // what userland last set (apple80211_power_data +8)
     uint8_t countryCode[3] = {'X', 'Z', 0}; // Apple's "unknown country" code until the core's domain is published

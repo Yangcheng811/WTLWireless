@@ -258,6 +258,44 @@ struct mtk_core_ops_v6 {
     // A band there comes with the 6 GHz scan.
 };
 
+// ---- AWDL radio bridge (WTLWirelessAWDLIf <-> MT7925 core) ----------------------------------------------------------
+// Queried via callPlatformFunction(MTK_CORE_OPS_AWDL, false, &ops, &core, NULL, NULL).
+#define MTK_CORE_OPS_AWDL    "mtk-core-ops-awdl"
+#define MTK_CORE_AWDL_VER    1
+
+struct mtk_awdl_callbacks {
+    uint32_t version;           // MTK_CORE_AWDL_VER
+    uint32_t size;              // sizeof(struct mtk_awdl_callbacks)
+    void *ctx;
+    // Full 802.11 management Action frame (starting at FC 0xd0, no FCS). Called on core work loop gate.
+    void (*rx_action)(void *ctx, const uint8_t *frame, uint32_t len, uint8_t channel, int8_t rssi);
+    // Full 802.11 Data frame (starting at FC 0x08/0x88, no FCS). Called on core work loop gate.
+    void (*rx_data)(void *ctx, const uint8_t *frame, uint32_t len, uint8_t channel, int8_t rssi);
+};
+
+struct mtk_awdl_config {
+    uint32_t enabled;           // AWDL sync enabled
+    uint8_t local_addr[6];      // awdl0 MAC address
+    uint8_t bssid[6];           // 00:25:00:ff:94:73
+    uint8_t master_ch;          // primary AWDL channel (e.g. 6 or 149)
+    uint8_t sec_master_ch;      // secondary AWDL channel (e.g. 149 or 6)
+    uint8_t presence_mode;      // 1..4
+    uint8_t _pad;
+};
+
+struct mtk_awdl_ops {
+    uint32_t version;           // MTK_CORE_AWDL_VER
+    uint32_t size;              // sizeof(struct mtk_awdl_ops)
+    // Register (cb != NULL) or remove (cb == NULL); takes core gate internally.
+    int (*set_callbacks)(void *core, const struct mtk_awdl_callbacks *cb);
+    // Update AWDL config (gate held).
+    int (*set_config)(void *core, const struct mtk_awdl_config *cfg);
+    // Update/queue latest AWDL Action frame (802.11 starting at 0xd0) for TX on `channel` (0 = current/master). Gate held.
+    int (*tx_action)(void *core, const uint8_t *frame, uint32_t len, uint8_t channel);
+    // Queue an AWDL 802.11 Data frame (starting at 0x08) for TX on `channel` (0 = master). Gate held. Returns MTK_TX_*.
+    int (*tx_data)(void *core, const uint8_t *frame, uint32_t len, uint8_t channel);
+};
+
 #ifdef __cplusplus
 }
 #endif

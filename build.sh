@@ -100,7 +100,7 @@ fi
 
 echo "=== native ($ABI, $GEN)"
 OBJS=""
-for s in MtkNativeTrace WTLWirelessNative WTLWirelessNativeIf WTLWirelessNativeReq; do
+for s in MtkNativeTrace WTLWirelessNative WTLWirelessNativeIf WTLWirelessNativeReq WTLWirelessAWDLIf; do
   clang++ $CXXFLAGS $ABIDEF -Iabi/$ABI -Isrc/core -Isrc/native -c src/native/$s.cpp -o out/obj/native/$s.o
   OBJS="$OBJS out/obj/native/$s.o"
 done

@@ -65,6 +65,8 @@ public:
     uint32_t submitPackets(IOSkywalkPacket *const *packets, uint32_t count);
     static void tick(OSObject *owner, IOTimerEventSource *);
 
+    IOReturn setVIRTUAL_IF_CREATE(apple80211_virt_if_create_data *d) override;
+
 #define MTK_IFACE_DECLS
 #include "iface_stubs.inc"
 #undef MTK_IFACE_DECLS

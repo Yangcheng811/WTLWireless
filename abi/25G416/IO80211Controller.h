@@ -112,9 +112,9 @@ public:
     /* 442 */ virtual IO80211PostOffice * CreatePostOffice();   // ret: result stored in the ivars, null-checked
     /* 443 */ virtual bool attachInterface(OSObject* a1, IOService* a2);   // ret: base returns setne al
     /* 444 */ virtual IOReturn detachInterface(OSObject* a1, bool a2);   // ret: guess
-    /* 445 */ virtual IOReturn createVirtualInterface(ether_addr* a1, uint32_t a2);   // ret: guess
-    /* 446 */ virtual IOReturn attachVirtualInterface(IO80211VirtualInterface** a1, ether_addr* a2, uint32_t a3, bool a4);   // ret: guess
-    /* 447 */ virtual IOReturn detachVirtualInterface(IO80211VirtualInterface* a1, bool a2);   // ret: guess
+    /* 445 */ virtual IO80211VirtualInterface* createVirtualInterface(ether_addr* a1, uint32_t a2);
+    /* 446 */ virtual bool attachVirtualInterface(IO80211VirtualInterface** a1, ether_addr* a2, uint32_t a3, bool a4);
+    /* 447 */ virtual bool detachVirtualInterface(IO80211VirtualInterface* a1, bool a2);
     /* 448 */ virtual void _RESERVEDIO80211Controller0();
     /* 449 */ virtual void _RESERVEDIO80211Controller1();
     /* 450 */ virtual void _RESERVEDIO80211Controller2();

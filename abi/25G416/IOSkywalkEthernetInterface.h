@@ -65,7 +65,9 @@ public:
     /* 354 */ virtual void _RESERVEDIOSkywalkEthernetInterface10();
 
     struct RegistrationInfo;   // opaque 0x130-byte block (version 1, size 0x130, MAC at +0x108)
-    IOReturn initRegistrationInfo(RegistrationInfo* info, uint32_t version, unsigned long size);   // exported: __ZN26IOSkywalkEthernetInterface20initRegistrationInfoEPNS_16RegistrationInfoEjm; called with (info, 1, 0x130) on a zeroed block
+    bool initRegistrationInfo(RegistrationInfo* info, uint32_t version, unsigned long size);   // exported: __ZN26IOSkywalkEthernetInterface20initRegistrationInfoEPNS_16RegistrationInfoEjm; returns true on success
+    IOReturn registerEthernetInterface(const RegistrationInfo* info, IOSkywalkPacketQueue** queues, unsigned int queueCount, IOSkywalkPacketBufferPool* txPool, IOSkywalkPacketBufferPool* rxPool, unsigned int flags);
+    IOReturn deregisterEthernetInterface(unsigned int flags);
 
 protected:
     uint8_t iOSkywalkEthernetInterfaceOpaque[0x120 - sizeof(IOSkywalkNetworkInterface)];   // ivars of Apple's class: layout not determined

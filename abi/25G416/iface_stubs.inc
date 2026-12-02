@@ -90,7 +90,7 @@
     IOReturn setIE(apple80211_ie_data* a1) override;   // slot 555
     IOReturn setWOW_TEST(apple80211_wow_test_data* a1) override;   // slot 556
     IOReturn setCLEAR_PMKSA_CACHE(void* a1) override;   // slot 557
-    IOReturn setVIRTUAL_IF_CREATE(apple80211_virt_if_create_data* a1) override;   // slot 558
+    // setVIRTUAL_IF_CREATE (slot 558) implemented in WTLWirelessNativeReq.cpp
     IOReturn setHT_CAPABILITY(apple80211_ht_capability* a1) override;   // slot 559
     IOReturn setOFFLOAD_ARP(apple80211_offload_arp_data* a1) override;   // slot 560
     IOReturn setOFFLOAD_NDP(apple80211_offload_ndp_data* a1) override;   // slot 561
@@ -276,7 +276,7 @@ IOReturn WTLWirelessNativeIf::setAP_MODE(apple80211_apmode_data* a1) { nativeCal
 IOReturn WTLWirelessNativeIf::setIE(apple80211_ie_data* a1) { nativeCall(ctl, 'S', 555); return kIOReturnUnsupported; }
 IOReturn WTLWirelessNativeIf::setWOW_TEST(apple80211_wow_test_data* a1) { nativeCall(ctl, 'S', 556); return kIOReturnUnsupported; }
 IOReturn WTLWirelessNativeIf::setCLEAR_PMKSA_CACHE(void* a1) { nativeCall(ctl, 'S', 557); return kIOReturnUnsupported; }
-IOReturn WTLWirelessNativeIf::setVIRTUAL_IF_CREATE(apple80211_virt_if_create_data* a1) { nativeCall(ctl, 'S', 558); return kIOReturnUnsupported; }
+// setVIRTUAL_IF_CREATE (slot 558) implemented in WTLWirelessNativeReq.cpp
 IOReturn WTLWirelessNativeIf::setHT_CAPABILITY(apple80211_ht_capability* a1) { nativeCall(ctl, 'S', 559); return kIOReturnUnsupported; }
 IOReturn WTLWirelessNativeIf::setOFFLOAD_ARP(apple80211_offload_arp_data* a1) { nativeCall(ctl, 'S', 560); return kIOReturnUnsupported; }
 IOReturn WTLWirelessNativeIf::setOFFLOAD_NDP(apple80211_offload_ndp_data* a1) { nativeCall(ctl, 'S', 561); return kIOReturnUnsupported; }

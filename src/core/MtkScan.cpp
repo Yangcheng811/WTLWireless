@@ -153,9 +153,14 @@ void WTLWireless::noteEvent(const uint8_t *p, uint32_t len) {
     evCount[p[36]]++;
     if (p[36] == EVENT_SCAN_DONE) scanDone = true;
     if (p[36] == 0x27 && len >= 55) {         // MCU_UNI_EVENT_ROC grant: TLV at 48 {tag, len, bss_idx, tokenid, status}
-        rocTok = p[53];
-        rocStatus = p[54];
-        rocGrant = true;
+        uint8_t tok = p[53], st = p[54];
+        if (awdlRocPending && tok == awdlRocTok) {
+            awdlRocNoteGrant(tok, st);
+        } else {
+            rocTok = tok;
+            rocStatus = st;
+            rocGrant = true;
+        }
     }
     if (evDumps < 4 && p[36] != 0x01) {       // 0x01 = command results, already counted
         char key[24], hex[3 * 64 + 1];
@@ -188,9 +193,13 @@ void WTLWireless::dispatchRx(const uint8_t *p, uint32_t len) {
     switch (rxKind(p, len)) {
     case RX_FRAME:
         rxFrames++;
+        if (awdlCfg.enabled && awdlScanRxAction(p, len)) break;
         noteMgmt(p, len);
         if (linkUp || joinState >= 3) rxFrame(p, len);
-        else mtkParseFrame(p, len);
+        else {
+            if (awdlCfg.enabled) awdlRxRaw(p, len);
+            mtkParseFrame(p, len);
+        }
         break;
     case RX_TXS:
         txStatus(p, len);
