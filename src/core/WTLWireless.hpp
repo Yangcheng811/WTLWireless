@@ -281,6 +281,15 @@ private:
     bool awdlScanRxAction(const uint8_t *p, uint32_t len);
     bool awdlHandleRxAction(const uint8_t *f, uint32_t flen, int8_t rssi);
     bool awdlHandleRxData(const uint8_t *f, uint32_t flen, int8_t rssi);
+    void awdlBaQueue(const uint8_t *f, uint32_t flen);
+    void awdlBaService();
+    void awdlHandleRxBar(const uint8_t *f, uint32_t flen);
+    int awdlStaBa(uint8_t tid, uint16_t ssn, uint16_t win, bool tx, bool enable);
+    void awdlRxBaStart(uint8_t tid, uint16_t ssn, uint16_t win);
+    void awdlRxBaStop(uint8_t tid);
+    void awdlRxBaReleaseHead(uint8_t tid);
+    void awdlRxBaCheckTimeout();
+    void awdlTxBaRequest();
     int awdlRocAcquire(uint8_t ch, uint32_t durMs);
     void awdlRocAbort();
     bool awdlTxRaw(const uint8_t *f, uint32_t flen, bool isAction);
@@ -474,6 +483,7 @@ private:
     bool rxDropOn = false;                     // boot-arg mtkrxdrop=1: count and sample the frames rxFrame drops (AWDL phase 0)
     mtk_rxdrop rxDrop = {};
     uint32_t txInFlight = 0, txInFlightPeak = 0, txCapped = 0, txQueued = 0;
+    uint32_t lastEn0TxTick = 0;
     bool w6Pass = false;
 
     // W8 HT/VHT: the AP's capabilities from its beacon, and what the association settled on
@@ -524,6 +534,7 @@ private:
     uint8_t awdlRocCh = 0;
     uint32_t awdlRocDurMs = 100;
     uint32_t awdlRocNextAt = 0, awdlRocEndAt = 0, awdlRocReqAt = 0, awdlSlotIdx = 0;
+    uint32_t awdlLastRocTick = 0;
     // Peer 16-slot EAW schedule tracked from incoming peer TLV 4 + TLV 18 for aligned ROC
     bool awdlPeerSchedValid = false;
     uint32_t awdlPeerAnchorEaw = 0;
@@ -542,34 +553,77 @@ private:
     uint32_t awdlActLen = 0;
     uint8_t awdlActCh = 0;
     bool awdlActReady = false;
-    // Ring of outbound AWDL Data frames waiting for an AWDL window (128 slots for AirDrop bursts)
+    // Ring of outbound AWDL Data frames waiting for an AWDL window (256 slots for AirDrop bursts)
     struct AwdlTxPkt { uint16_t len; uint8_t ch; uint8_t buf[1600]; };
-    static constexpr uint32_t kAwdlTxQ = 128;
+    static constexpr uint32_t kAwdlTxQ = 512;
     AwdlTxPkt awdlTxQ[kAwdlTxQ] = {};
     uint32_t awdlTxHead = 0, awdlTxTail = 0;
     // AWDL telemetry counters
     uint32_t awdlRocReqs = 0, awdlRocGrants = 0, awdlRocFails = 0;
-    uint32_t awdlTxActCount = 0, awdlTxDataCount = 0, awdlTxDropCount = 0;
+    uint32_t awdlTxActCount = 0, awdlTxDataCount = 0, awdlTxUniCount = 0, awdlTxDropCount = 0;
     uint32_t awdlRxActCount = 0, awdlRxDataCount = 0, awdlRxActAny = 0;
     uint32_t awdlRxBssidHits = 0, awdlRxProbeRxd0 = 0;
     uint16_t awdlRxProbeFc = 0, awdlRxProbeOff = 0, awdlRxProbeLen = 0;
     uint32_t awdlRfcrVal = 0;
     bool awdlFilterPending = false;
     bool awdlVifPending = false, awdlVifActive = false, awdlRocUseBss0 = false;
+    bool awdlUseWmm1 = true, awdlIbssMode = false;
+    bool awdlVif1Conn = false;
+    int awdlVif1ConnRc = 0;
+    uint8_t awdlMccState = 0; // 0=idle, 1=GO_START_BSS pending, 2=MCC active, 3=fallback ROC
+    uint8_t awdlMccFails = 0;
+    int awdlMccPmRc = 0, awdlMccBmcRc = 0;
+    uint32_t awdlRocLeadMs = 16;
+    void awdlActivateBss1(uint8_t ch);
+    void awdlStopMcc();
+    void awdlResetAfterReload();
+    int awdlSetPeerFixedRate(bool fixed, uint8_t mcs);
     bool awdlPeerStaPending = false, awdlPeerStaActive = false;
     int awdlPeerStaRc = 0;
+    bool awdlRaFixActive = false;
+    uint8_t awdlRaFixMcs = 0;
+    int awdlRaFixRc = 0;
+    uint32_t awdlRaFixTxsStart = 0, awdlRaFixErrStart = 0;
     uint8_t awdlPeerStaMac[6] = {}, awdlWantPeerMac[6] = {};
     bool awdlSnifferOn = false;
     bool awdlSniffPending = false;
-    uint32_t awdlSniffArmAt = 0;
+    uint32_t awdlSniffArmAt = 0, awdlSniffOffAt = 0;
     int awdlSnifferRc = 0;
     uint32_t awdlSnifferCount = 0;
     uint32_t awdlLastTxDataTick = 0, awdlDataWinIdx = 0;
     uint32_t awdlTxsCount = 0, awdlTxsAckErr = 0, awdlTxsLast[8] = {};
-    int awdlVifDevRc = 0, awdlVifBssRc = 0;
+    uint32_t awdlTxsPeerCount = 0, awdlTxsPeerAckErr = 0, awdlTxsPeerConsecErr = 0, awdlTxsPeerLast[8] = {};
+    bool awdlForce20Runtime = false;
+    int awdlVifDevRc = 0, awdlVifBssRc = 0, awdlVifEdcaRc = 0;
     uint8_t awdlVifMac[6] = {}, awdlVifBssid[6] = {};
     uint8_t awdlLastPeer[6] = {};
     int8_t awdlLastRssi = -127;
+    // Live MT7925 firmware-to-host logging (mtkfwlog=1|2 boot-arg)
+    uint8_t fwLogCtrl = 0;
+    uint32_t fwLogCount = 0;
+    char fwLastLog[160] = {};
+    char awdlRocLog[256] = {};
+    uint32_t awdlRocLogCount = 0;
+    // AWDL Block Ack (A-MPDU) state on BSS_IDX=1 / WCID=2 (per-TID 0..7)
+    static constexpr uint32_t kAwdlBaWin = 64;
+    struct AwdlBaSlot { uint16_t len; uint8_t ch; int8_t rssi; uint32_t at; uint8_t buf[1600]; };
+    struct AwdlRxTid {
+        AwdlBaSlot *slots = nullptr;
+        bool active = false, started = false;
+        uint16_t head = 0, size = 64, nframes = 0;
+    };
+    AwdlRxTid awdlRxBa[8] = {};
+    uint8_t awdlRxBaTidMask = 0;
+    bool awdlRxBaBlocked = false;
+    uint32_t awdlRxBaSessions = 0, awdlRxBaBars = 0, awdlRxBaDups = 0, awdlRxBaTimeouts = 0;
+    uint32_t awdlRxBaRxAtStart = 0, awdlRxBaBarsAtStart = 0;
+    int awdlRxBaLastRc = 0;
+    uint8_t awdlTxBaState = 0, awdlTxBaDialog = 0, awdlTxBaRetries = 0, awdlTxBaDelbas = 0; // 0=idle, 1=req sent, 2=active, 3=refused
+    uint16_t awdlTxBaSsn = 0, awdlTxBaWin = 0, awdlTxBaStatus = 0;
+    uint32_t awdlTxBaNextTick = 0, awdlTxBaSessions = 0;
+    int awdlTxBaLastRc = 0;
+    BaEvt awdlBaQ[8] = {};
+    uint8_t awdlBaQHead = 0, awdlBaQTail = 0;
 };
 
 #endif

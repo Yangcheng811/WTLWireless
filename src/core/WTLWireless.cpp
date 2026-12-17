@@ -145,6 +145,10 @@ bool WTLWireless::start(IOService *provider) {
     uint32_t rxDropArg = 0;                     // AWDL phase 0 instrumentation, off unless the boot-arg says 1
     PE_parse_boot_argn("mtkrxdrop", &rxDropArg, sizeof(rxDropArg));
     rxDropOn = rxDropArg == 1;
+    uint32_t fwLogArg = 0;                      // Live MT7925 firmware log to host (mtkfwlog=1 or 2)
+    PE_parse_boot_argn("mtkfwlog", &fwLogArg, sizeof(fwLogArg));
+    fwLogCtrl = (uint8_t)(fwLogArg <= 2 ? fwLogArg : 2);
+    if (fwLogCtrl) setNum("MtkFwLogCtrl", fwLogCtrl);
     // 0.10.0: which front end owns the data path. MtkFrontEnd "native" waits for WTLWirelessNative.kext (falls back to the
     // Ethernet front end if it declines or stays away); boot-arg mtkfe=native|ethernet overrides the plist
     if (OSString *feStr = OSDynamicCast(OSString, getProperty("MtkFrontEnd"))) feNativeWanted = feStr->isEqualTo("native");
@@ -333,6 +337,12 @@ void WTLWireless::free() {
         thread_call_cancel(feFallbackCall);
         thread_call_free(feFallbackCall);
         feFallbackCall = nullptr;
+    }
+    for (int tid = 0; tid < 8; tid++) {
+        if (awdlRxBa[tid].slots) {
+            IOFree(awdlRxBa[tid].slots, sizeof(AwdlBaSlot) * kAwdlBaWin);
+            awdlRxBa[tid].slots = nullptr;
+        }
     }
     OSSafeReleaseNULL(frontEnd);
     OSSafeReleaseNULL(workLoop);

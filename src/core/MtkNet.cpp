@@ -111,11 +111,14 @@ void WTLWireless::txQueue(uint32_t flen, uint8_t qIdx, uint8_t ftype, uint8_t st
     txBusy[slot] = true;
     txBusyAt[slot] = ticks;
     txInFlight++;
-    txQueued++;
+    if (wcid == AP_WCID) {
+        txQueued++;
+        lastEn0TxTick = ticks;
+        lastTxTick = ticks;
+    }
     if (txInFlight > txInFlightPeak) txInFlightPeak = txInFlight;
     txData.head = (uint16_t)((slot + 1) % txData.n);
     rawWrite(txData.regs + 8, txData.head);
-    lastTxTick = ticks;
 }
 
 // Management frame (auth / assoc / deauth / block ack) at 6 Mb/s with TX status, waits until the device fetched it
@@ -196,10 +199,18 @@ void WTLWireless::rxFrame(const uint8_t *p, uint32_t len) {
 
     uint16_t fc = le16(f);
     uint8_t type = (fc >> 2) & 3, sub = (fc >> 4) & 0xf;
-    if (flen < 24) { rxBad++; return; }
-    if (type == 1) {                                                  // control: BlockAckReq from the AP
-        if (sub == 8 && !memcmp(f + 4, mac, 6) && !memcmp(f + 10, tgtBssid, 6)) rxBar(f, flen);
+    if (type == 1 && sub == 8 && flen >= 20) {                        // control: BlockAckReq (20 bytes)
+        if (awdlCfg.enabled && awdlRxBaTidMask && !memcmp(f + 4, awdlCfg.local_addr, 6)) {
+            awdlHandleRxBar(f, flen);
+            return;
+        }
+        if (flen >= 24 && !memcmp(f + 4, mac, 6) && !memcmp(f + 10, tgtBssid, 6)) rxBar(f, flen);
         else if (rxDropOn) mtk_rxdrop_note(&rxDrop, MTK_RXDROP_CTRL_OTHER, f, flen);
+        return;
+    }
+    if (flen < 24) { rxBad++; return; }
+    if (type == 1) {
+        if (rxDropOn) mtk_rxdrop_note(&rxDrop, MTK_RXDROP_CTRL_OTHER, f, flen);
         return;
     }
     if (type == 0) {
@@ -210,6 +221,10 @@ void WTLWireless::rxFrame(const uint8_t *p, uint32_t len) {
         bool mgmtUsed = false;                                        // for the phase 0 drop counter only
         if (sub == 13 && flen >= 28) {
             if (awdlCfg.enabled) awdlRxActAny++;
+            if (awdlCfg.enabled && f[24] == 3 && !memcmp(f + 4, awdlCfg.local_addr, 6) && !memcmp(f + 16, awdlCfg.bssid, 6)) {
+                awdlBaQueue(f, flen);                                 // AWDL Block Ack Action (ADDBA / DELBA)
+                return;
+            }
             if (flen >= 40 && awdlHandleRxAction(f, flen, rxRssi(p, len, rxd1))) return;
         }
         if (sub == 13 && flen >= 28 && f[24] == 3 && !memcmp(f + 4, mac, 6) && !memcmp(f + 16, tgtBssid, 6)) {
@@ -304,7 +319,7 @@ void WTLWireless::addbaDecline(const uint8_t *f, uint32_t flen) {
     addbaDeclined++;
 }
 
-// PKT_TYPE_TXS (mt7925_queue_rx_skb, mt7925_mac_add_txs_skb): records of 8 dwords from dword 2.
+// PKT_TYPE_TXS (mt7925_rx_check: MT_TXS_HDR_SIZE=4 DW=16B, MT_TXS_SIZE=12 DW=48B on MT7925 Connac3).
 // TXS0 rate (mode 9:6, nss 13:10, mcs 5:0), BW 31:29, ACK errors 18:16; TXS1 power 7:0; TXS2 WCID 27:16;
 // TXS5 (format 0) tx count 29:25
 void WTLWireless::txStatus(const uint8_t *p, uint32_t len) {
@@ -312,14 +327,37 @@ void WTLWireless::txStatus(const uint8_t *p, uint32_t len) {
         // Capture raw TXS header/first record even if format/offset differs on Connac3
         for (int i = 0; i < 8; i++) awdlTxsLast[i] = le32(p + 4 * i);
     }
-    for (uint32_t o = 8; o + 32 <= len; o += 32) {
+    const uint32_t hdrBytes = 16, recBytes = 48;
+    for (uint32_t o = hdrBytes; o + recBytes <= len; o += recBytes) {
         uint32_t w[8];
         for (int i = 0; i < 8; i++) w[i] = le32(p + o + 4 * i);
         uint32_t wcid = (w[2] >> 16) & 0xfff;
         if (wcid != AP_WCID && awdlCfg.enabled) {
-            awdlTxsCount++;
-            if (w[0] & (7u << 16)) awdlTxsAckErr++;
-            memcpy(awdlTxsLast, w, sizeof(awdlTxsLast));
+            uint32_t fmt = (w[0] >> 23) & 3;
+            if (wcid == 2 && fmt == 0) {
+                awdlTxsPeerCount++;
+                if (w[0] & (7u << 16)) {
+                    awdlTxsPeerAckErr++;
+                    awdlTxsPeerConsecErr++;
+                    if (awdlUseWmm1 && awdlTxsPeerConsecErr >= 6) {
+                        awdlUseWmm1 = false;
+                        awdlTxsPeerConsecErr = 0;
+                        IOLog("WTLWirelessAWDL: WMM1 AC_BE had 6 consecutive ACK errors, falling back to Q_IDX_MGMT (keeping 80 MHz)\n");
+                    } else if (!awdlForce20Runtime && awdlTxsPeerConsecErr >= 6) {
+                        awdlForce20Runtime = true;
+                        awdlPeerStaPending = true;
+                        IOLog("WTLWirelessAWDL: 80 MHz peer TX had 6 consecutive ACK errors, falling back to 20 MHz VHT\n");
+                    }
+                } else {
+                    awdlTxsPeerConsecErr = 0;
+                }
+                memcpy(awdlTxsPeerLast, w, sizeof(awdlTxsPeerLast));
+            }
+            if (fmt == 0) {
+                awdlTxsCount++;
+                if (w[0] & (7u << 16)) awdlTxsAckErr++;
+                memcpy(awdlTxsLast, w, sizeof(awdlTxsLast));
+            }
             continue;
         }
         if (((w[0] >> 23) & 3) > 1) continue;                     // TXS_FORMAT
@@ -578,6 +616,7 @@ int WTLWireless::reload(const char *why) {
         stallReloadFails++;
         return -8;
     }
+    awdlResetAfterReload();
     scanWanted = true;
     cmKick = true;
     rejoinPending = true;

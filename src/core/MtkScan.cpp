@@ -19,10 +19,11 @@
 
 namespace {
 constexpr uint32_t MCU_UNI_TXD_LEN = 48;   // struct mt76_connac2_mcu_uni_txd
-constexpr uint8_t UNI_DEV_INFO_UPDATE = 0x01, UNI_BSS_INFO_UPDATE = 0x02, UNI_CHIP_CONFIG = 0x0e,
+constexpr uint8_t UNI_DEV_INFO_UPDATE = 0x01, UNI_BSS_INFO_UPDATE = 0x02, UNI_WSYS_CONFIG = 0x0b,
+                  UNI_CHIP_CONFIG = 0x0e,
                   UNI_SET_DOMAIN_INFO = 0x15, UNI_SCAN_REQ = 0x16, UNI_SET_DBDC_PARMS = 0x28, UNI_EFUSE_CTRL = 0x2d;
 constexpr uint8_t MCU_CMD_ACK = 1u << 0, MCU_CMD_UNI = 1u << 1, MCU_CMD_SET = 1u << 2;
-constexpr uint8_t EVENT_SCAN_DONE = 0x0e;      // MCU_UNI_EVENT_SCAN_DONE
+constexpr uint8_t EVENT_FW_LOG = 0x04, EVENT_SCAN_DONE = 0x0e;      // MCU_UNI_EVENT_FW_LOG_2_HOST / SCAN_DONE
 constexpr uint32_t MDP_DCR0 = 0x820cc800, MDP_DCR1 = 0x820cc804;
 constexpr uint8_t UNI_BAND_CONFIG = 0x08;
 // mt792x_regs.h, per band
@@ -151,9 +152,60 @@ void WTLWireless::noteEvent(const uint8_t *p, uint32_t len) {
     rxEvents++;
     if (len < 44) { evShort++; return; }
     evCount[p[36]]++;
+    if (p[36] == EVENT_FW_LOG && len >= 58) {
+        // MCU_UNI_EVENT_FW_LOG_2_HOST (mt7925_mcu_uni_debug_msg_event): hdr starts at p + 48
+        const uint8_t *hdr = p + 48;
+        uint8_t id = hdr[8], type = hdr[9] & 7;
+        char msg[160] = {};
+        if (id == 0x28) {
+            uint32_t slen = len - 56;
+            if (slen >= sizeof(msg)) slen = sizeof(msg) - 1;
+            for (uint32_t i = 0; i < slen; i++) {
+                uint8_t c = p[56 + i];
+                msg[i] = (c >= 0x20 && c < 0x7f) ? (char)c : ' ';
+            }
+            msg[slen] = 0;
+        } else if (id == 0xa8 && type == 2 && len >= 64) {
+            uint32_t slen = hdr[10];
+            if (64 + slen > len) slen = len - 64;
+            if (slen >= sizeof(msg)) slen = sizeof(msg) - 1;
+            for (uint32_t i = 0; i < slen; i++) {
+                uint8_t c = p[64 + i];
+                msg[i] = (c >= 0x20 && c < 0x7f) ? (char)c : ' ';
+            }
+            msg[slen] = 0;
+        } else if (id == 0xa8 && type == 0 && len >= 68) {
+            uint16_t tlvLen = le16(hdr + 2);
+            uint32_t idx = le32(hdr + 16);
+            int nr = (tlvLen >= 20) ? (int)((tlvLen - 20) / 4) : 0;
+            if (nr > 6) nr = 6;
+            int k = snprintf(msg, sizeof(msg), "idx=0x%x(%d)", idx, nr);
+            for (int i = 0; i < nr && 68 + (uint32_t)(i + 1) * 4 <= len && k < (int)sizeof(msg) - 12; i++)
+                k += snprintf(msg + k, sizeof(msg) - k, " %08x", le32(p + 68 + i * 4));
+        }
+        if (msg[0]) {
+            fwLogCount++;
+            bool isText = (id == 0x28) || (id == 0xa8 && type == 2);
+            if (isText || !fwLastLog[0]) strlcpy(fwLastLog, msg, sizeof(fwLastLog));
+            if (fwLogCtrl && isText) IOLog("WTLFwLog[%u]: %s\n", fwLogCount, msg);
+            if (isText || fwLogCount == 1 || (fwLogCount & 255) == 0) {
+                setNum("MtkFwLogCount", fwLogCount);
+                setProperty("MtkFwLastLog", fwLastLog);
+            }
+        }
+    }
     if (p[36] == EVENT_SCAN_DONE) scanDone = true;
     if (p[36] == 0x27 && len >= 55) {         // MCU_UNI_EVENT_ROC grant: TLV at 48 {tag, len, bss_idx, tokenid, status}
-        uint8_t tok = p[53], st = p[54];
+        uint8_t rocBss = p[52], tok = p[53], st = p[54];
+        if (awdlRocLogCount < 16) {
+            size_t cur = strlen(awdlRocLog);
+            if (cur + 28 < sizeof(awdlRocLog)) {
+                snprintf(awdlRocLog + cur, sizeof(awdlRocLog) - cur, "E(b%u,t%02x,s%u,@%u) ",
+                         rocBss, tok, st, ticks);
+                awdlRocLogCount++;
+                setProperty("MtkAwdlRocLog", awdlRocLog);
+            }
+        }
         if (awdlRocPending && tok == awdlRocTok) {
             awdlRocNoteGrant(tok, st);
         } else {
@@ -162,7 +214,7 @@ void WTLWireless::noteEvent(const uint8_t *p, uint32_t len) {
             rocGrant = true;
         }
     }
-    if (evDumps < 4 && p[36] != 0x01) {       // 0x01 = command results, already counted
+    if (evDumps < 4 && p[36] != 0x01 && p[36] != EVENT_FW_LOG) {       // 0x01 = command results, 0x04 = fwlog
         char key[24], hex[3 * 64 + 1];
         uint32_t n = len < 64 ? len : 64, k = 0;
         for (uint32_t i = 0; i < n; i++) k += snprintf(hex + k, sizeof(hex) - k, "%02x", p[i]);
@@ -587,6 +639,11 @@ int WTLWireless::hwInit(bool keepMac) {
     put32(flt + 12, (1u << 31) | (1u << 6));    // fif
     setNum("MtkW4RxFilter", (uint32_t)uniCmd(UNI_BAND_CONFIG, flt, sizeof(flt), false, nullptr, 0, nullptr));
     setNum("MtkW4RfcrAfterFilter", rr(rmacBase(0)));
+    if (fwLogCtrl) {
+        // mt7925_mcu_fw_log_2_host: MCU_UNI_CMD_WSYS_CONFIG (0x0b), tag 0 (UNI_WSYS_CONFIG_FW_LOG_CTRL), len 8
+        uint8_t fwlog[12] = {0, 0, 0, 0, 0, 0, 8, 0, fwLogCtrl, 0, 0, 0};
+        setNum("MtkW4FwLogRc", (uint32_t)uniCmd(UNI_WSYS_CONFIG, fwlog, sizeof(fwlog), false, nullptr, 0, nullptr));
+    }
     if (fwDead) { step("W4 fail: firmware stopped answering during hardware init"); return -1; }
     step("W4 pass: station ready (MAC, domain, power), scanning from the tick");
     return 0;

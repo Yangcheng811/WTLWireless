@@ -6,6 +6,7 @@
 #include "MtkNativeTrace.hpp"
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
+#include <pexpert/pexpert.h>
 #include <string.h>
 
 #define super IO80211AWDLProtocol
@@ -64,6 +65,20 @@ inline uint8_t globalOperatingClass20(uint8_t ch) {
     if (ch >= 149 && ch <= 161) return 124;
     if (ch == 165) return 125;
     return 0;
+}
+inline bool awdlAllow80MHz() {
+    static int cached = -1;
+    if (cached < 0) {
+        int v = 0;
+        bool force20 = PE_parse_boot_argn("-mtkawdl20", &v, sizeof(v)) ||
+                       (PE_parse_boot_argn("mtkawdl20", &v, sizeof(v)) && v != 0);
+        cached = force20 ? 0 : 1;
+    }
+    return cached != 0;
+}
+inline uint8_t globalOperatingClassAwdl(uint8_t ch, bool allow80) {
+    if (allow80 && ((ch >= 149 && ch <= 161) || (ch >= 36 && ch <= 48))) return 128;
+    return globalOperatingClass20(ch);
 }
 inline void rel(OSObject *o) { if (o) o->release(); }
 
@@ -242,15 +257,17 @@ uint32_t WTLWirelessAWDLIf::txSubAction(OSObject *owner, IOSkywalkTxSubmissionQu
             self->pendingTx[self->pendingTxCount++] = p;
             continue;
         }
+        bool isUnicast = (eth[0] & 1) == 0;
+        uint32_t macHdrLen = isUnicast ? 26u : 24u;
         uint32_t ipLen = len - 14;
-        if (24 + 16 + ipLen > 1600) {
+        if (macHdrLen + 16 + ipLen > 1600) {
             self->txDataDropped++;
             self->pendingTx[self->pendingTxCount++] = p;
             continue;
         }
         uint8_t *f = self->txFrameBuf;
-        bzero(f, 24);
-        f[0] = 0x08;                                    // Data, non-QoS
+        bzero(f, macHdrLen);
+        f[0] = isUnicast ? 0x88 : 0x08;                 // QoS Data (TID 0, VHT/HT MCS) for unicast; non-QoS 0x08 for multicast mDNS
         f[1] = 0x00;                                    // ToDS=0, FromDS=0, Unprotected
         memcpy(f + 4, eth, 6);                          // DA
         memcpy(f + 10, self->localAddr, 6);             // SA
@@ -259,25 +276,27 @@ uint32_t WTLWirelessAWDLIf::txSubAction(OSObject *owner, IOSkywalkTxSubmissionQu
         put16le(f + 22, (uint16_t)((seq & 0x0fff) << 4));
         // 16-byte AWDL LLC/SNAP + AWDL Data Header (aa aa 03 00 17 f2 08 00 | minExt presence seqLo seqHi 00 00 86 dd)
         static const uint8_t kAwdlPrefix[8] = {0xaa, 0xaa, 0x03, 0x00, 0x17, 0xf2, 0x08, 0x00};
-        memcpy(f + 24, kAwdlPrefix, 8);
-        f[32] = 3;
-        f[33] = self->presenceMode ? (uint8_t)self->presenceMode : 4;
-        put16le(f + 34, seq);
-        f[36] = 0;
-        f[37] = 0;
-        f[38] = 0x86;
-        f[39] = 0xdd;
-        memcpy(f + 40, eth + 14, ipLen);
-        fixIpv6L4Checksum(f + 40, ipLen);
+        uint8_t *p16 = f + macHdrLen;
+        memcpy(p16, kAwdlPrefix, 8);
+        p16[8] = 3;
+        p16[9] = self->presenceMode ? (uint8_t)self->presenceMode : 4;
+        put16le(p16 + 10, seq);
+        p16[12] = 0;
+        p16[13] = 0;
+        p16[14] = 0x86;
+        p16[15] = 0xdd;
+        memcpy(p16 + 16, eth + 14, ipLen);
+        fixIpv6L4Checksum(p16 + 16, ipLen);
 
         int rc = MTK_TX_DROPPED;
         uint8_t ch = (self->secMasterCh > 14) ? (uint8_t)(self->secMasterCh & 0xff)
                                               : (self->masterCh ? (uint8_t)(self->masterCh & 0xff) : 149);
-        self->coreLoop->runAction(gatedTxData, self, f, (void *)(uintptr_t)(40 + ipLen), (void *)(uintptr_t)ch, &rc);
+        self->coreLoop->runAction(gatedTxData, self, f, (void *)(uintptr_t)(macHdrLen + 16 + ipLen), (void *)(uintptr_t)ch, &rc);
         // Never break/return 0 on MTK_TX_STALL: Skywalk legacyDequeue stops calling txSubAction forever if 0 is returned!
         if (rc == MTK_TX_OK) self->txDataSent++;
         else self->txDataDropped++;
         self->pendingTx[self->pendingTxCount++] = p;
+        if (self->pendingTxCount >= 16) self->completeTx();
     }
     return used;
 }
@@ -750,7 +769,9 @@ uint32_t WTLWirelessAWDLIf::buildActionFrame(bool isMif, uint8_t *out, uint32_t 
     sp[38] = 0xff;                                          // fillChannel high
     uint8_t slots[16];
     for (unsigned i = 0; i < 16; i++) {
-        uint8_t ch = (i % 4 == 3) ? nch : mch;              // 149,149,149,6,...
+        // Apple-aligned 16-slot schedule: slot 8 = ch 6 (2.4 GHz), slots 0..7 & 9..15 = ch 149 (80 MHz Class 128)!
+        // Matches iPhone Low Power ([40,0,149,...,6,0,149,...]) AND High Power ([149x6,40,40,6,149x5,40,40]) 100%!
+        uint8_t ch = (i == 8) ? nch : mch;
         slots[i] = ch;
         sp[39 + 2 * i] = (ch <= 14) ? 0x2b : 0x1b;
         sp[40 + 2 * i] = ch;
@@ -773,9 +794,10 @@ uint32_t WTLWirelessAWDLIf::buildActionFrame(bool isMif, uint8_t *out, uint32_t 
     put16le(c2 + 1, 41);
     static const uint8_t kC2Hdr[6] = {15, 3, 0, 3, 0xff, 0xff};
     memcpy(c2 + 3, kC2Hdr, 6);
+    const bool allow80 = awdlAllow80MHz();
     for (unsigned i = 0; i < 16; i++) {
         c2[9 + 2 * i] = slots[i];
-        c2[10 + 2 * i] = globalOperatingClass20(slots[i]);
+        c2[10 + 2 * i] = globalOperatingClassAwdl(slots[i], allow80);
     }
 
     // 8. Copy remaining native TLVs from src (strip duplicate 4/5/18; update TLV 24 in-place)
@@ -823,7 +845,7 @@ uint32_t WTLWirelessAWDLIf::buildActionFrame(bool isMif, uint8_t *out, uint32_t 
         w += 3 + miTlv24Len;
     }
 
-    // 9. TLV 0x07: 9-byte Data Path / HT Capabilities (conservative 1-stream HT, if macOS didn't provide one)
+    // 9. TLV 0x07: 9-byte Data Path / HT Capabilities (2-stream HT MCS 0-15, q[3+3]=0x00)
     if (!hasNativeRates && w + kRatesTlvTotal <= cap) {
         uint8_t *q = out + w;
         bzero(q, kRatesTlvTotal);
@@ -832,6 +854,7 @@ uint32_t WTLWirelessAWDLIf::buildActionFrame(bool isMif, uint8_t *out, uint32_t 
         q[3 + 2] = 0x6f;
         q[3 + 4] = 0x1b;
         q[3 + 5] = 0xff;
+        q[3 + 6] = 0xff;
         w += kRatesTlvTotal;
     }
 
@@ -937,17 +960,22 @@ void WTLWirelessAWDLIf::bumpPeerManagerDataStats() {
 }
 
 void WTLWirelessAWDLIf::onTick() {
-    if (awdlTimer) awdlTimer->setTimeoutMS(16);
     tickCount++;
+    uint32_t prevTx = txDataSent, prevRx = rxDataDelivered;
     completeTx();
     drainRxAction();
     drainRxData();
+    if (txDataSent != prevTx || rxDataDelivered != prevRx || pendingTxCount != 0) lastActiveTick = tickCount;
+    bool fast = lastActiveTick && (tickCount - lastActiveTick) < 250;
+    if (awdlTimer) awdlTimer->setTimeoutMS(fast ? 2 : 16);
     bumpPeerManagerDataStats();
     postAwStartIfDue();
-    if (syncEnabled && (tickCount % 6) == 0) {
+    uint32_t actDiv = fast ? 48 : 6;
+    if (syncEnabled && (tickCount % actDiv) == 0) {
         sendPeriodicAction();
     }
-    if ((tickCount % 60) == 0) {
+    uint32_t pubDiv = fast ? 480 : 60;
+    if ((tickCount % pubDiv) == 0) {
         char s[192];
         snprintf(s, sizeof(s), "mgmtSub %u mgmtDrop %u svc %u/%u awStart %u txAct %u txData %u/%u comp %u rxData %u drop %u",
                  mgmtSubmitted, mgmtDrop, svcCache ? svcCache->records : 0u, svcMerges,

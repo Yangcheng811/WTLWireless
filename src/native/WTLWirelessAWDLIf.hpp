@@ -108,8 +108,8 @@ private:
         uint8_t bytes[1600];
     };
     static constexpr uint32_t kRxActRing = 32;
-    static constexpr uint32_t kRxDataRing = 64;
-    static constexpr uint32_t kPendingTxMax = 128;
+    static constexpr uint32_t kRxDataRing = 512;
+    static constexpr uint32_t kPendingTxMax = 256;
 
     static uint32_t txSubAction(OSObject *owner, IOSkywalkTxSubmissionQueue *q, IOSkywalkPacket *const *pkts, uint32_t count, void *ref);
     static uint32_t rxSubAction(OSObject *owner, IOSkywalkRxSubmissionQueue *q, IOSkywalkPacket *const *pkts, uint32_t count, void *ref);
@@ -231,6 +231,7 @@ private:
     uint16_t actSeq = 0;
     uint16_t dataSeq = 0;
     uint32_t tickCount = 0;
+    uint32_t lastActiveTick = 0;
     uint32_t ioctlCount = 0;
     uint32_t txSubCount = 0;
     uint32_t txDataSent = 0, txDataDropped = 0, txDataCompleted = 0;
