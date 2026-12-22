@@ -477,7 +477,11 @@ IO80211WorkQueue *WTLWirelessNative::getWorkQueue() const {
 
 IOWorkLoop *WTLWirelessNative::getWorkLoop() const {
     if (started && wq) return (IOWorkLoop *)wq;
-    if (provLoop) return provLoop;
+    // Never hand IONetworkController::start() the core's provLoop: IONetworkController attaches
+    // its command gate to the work loop returned during super::start(). Sharing provLoop creates
+    // an ABBA deadlock with WTLWirelessNativeIf / WTLWirelessAWDLIf (IONetworkController takes
+    // provLoop -> wq on power/link/display-wake calls while Skywalk TX/poll on wq takes wq -> provLoop).
+    // A dedicated ownLoop gives a strict lock hierarchy: ownLoop -> wq -> provLoop.
     WTLWirelessNative *self = const_cast<WTLWirelessNative *>(this);
     if (!self->ownLoop) self->ownLoop = IOWorkLoop::workLoop();
     return self->ownLoop;
