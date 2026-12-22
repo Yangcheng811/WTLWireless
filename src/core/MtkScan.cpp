@@ -53,6 +53,9 @@ bool fccCountry(const char *cc) {
     for (const char *f : fcc) if (cc[0] == f[0] && cc[1] == f[1]) return true;
     return false;
 }
+bool unii3ActiveCountry(const char *cc) {
+    return fccCountry(cc) || (cc[0] == 'C' && cc[1] == 'N');
+}
 
 // mt7925_queue_rx_skb (mt7925/mac.c): RXD0 PKT_TYPE bits 31:27, PKT_FLAG bits 19:16, SW_PKT_TYPE bits 31:16.
 // A frame is PKT_TYPE_NORMAL (2), or SW_PKT_TYPE FRAME (0x3801 under mask 0x380F), or RX_EVENT (7) with
@@ -387,9 +390,10 @@ uint32_t WTLWireless::domainChannels(uint8_t *ch, uint32_t *flags, uint32_t *n2)
     if (!fcc)
         for (uint32_t i = 0; i < sizeof(kCh2Extra); i++, n++) { ch[n] = kCh2Extra[i]; if (flags) flags[n] = CHAN_NO_IR; }
     *n2 = n;
+    bool unii3Active = unii3ActiveCountry(country);
     for (uint32_t i = 0; i < sizeof(kCh5); i++, n++) {
         ch[n] = kCh5[i];
-        if (flags) flags[n] = isDfs(kCh5[i]) ? CHAN_NO_IR | CHAN_RADAR : (!fcc && kCh5[i] >= 149) ? CHAN_NO_IR : 0;
+        if (flags) flags[n] = isDfs(kCh5[i]) ? CHAN_NO_IR | CHAN_RADAR : (!unii3Active && kCh5[i] >= 149) ? CHAN_NO_IR : 0;
     }
     return n;
 }
@@ -424,20 +428,31 @@ void WTLWireless::bssNote(const uint8_t *frame, uint32_t len, const char *ssid, 
         bss[idx].rssi = -127;
     }
     MtkBss &b = bss[idx];
-    memcpy(b.ssid, ssid, 33);
-    b.ssidLen = ssidLen;
+    bool hiddenSsid = (ssidLen == 0);
+    if (!hiddenSsid) {
+        bool allZero = true;
+        for (uint8_t k = 0; k < ssidLen; k++) if (ssid[k] != 0) { allZero = false; break; }
+        if (allZero) hiddenSsid = true;
+    }
+    const bool keepKnownProbe = hiddenSsid && b.ssidLen > 0;
+    if (!keepKnownProbe) {
+        memcpy(b.ssid, ssid, 33);
+        b.ssidLen = hiddenSsid ? 0 : ssidLen;
+    }
     if (ch) b.ch = ch;
     if (rssi != -127) b.rssi = rssi;
     b.bcnInt = le16(frame + 32);
     b.cap = le16(frame + 34);
-    uint32_t n = len - 36;
-    if (n > sizeof(b.ie)) n = sizeof(b.ie);
-    memcpy(b.ie, frame + 36, n);
-    b.ieLen = (uint16_t)n;
+    if (!keepKnownProbe) {
+        uint32_t n = len - 36;
+        if (n > sizeof(b.ie)) n = sizeof(b.ie);
+        memcpy(b.ie, frame + 36, n);
+        b.ieLen = (uint16_t)n;
+        bssParseSec(b);
+    }
     b.lastSeen = ticks;
     b.seenGen = bssGen;
     b.seen++;
-    bssParseSec(b);
     b.flags &= (uint8_t)~(MTK_BSS_JOINABLE | MTK_BSS_CURRENT);
     if (bssJoinable(b, false) || bssJoinable(b, true)) b.flags |= MTK_BSS_JOINABLE;
     if (joinState && !memcmp(b.bssid, tgtBssid, 6)) b.flags |= MTK_BSS_CURRENT;
@@ -492,10 +507,11 @@ bool WTLWireless::bssJoinable(const MtkBss &b, bool withKey) const {
     return true;
 }
 
-// Higher is better: signal, 5 GHz preferred, something we can join preferred
+// Higher is better: signal, 5 GHz preferred, fresh beats stale, something we can join preferred
 int WTLWireless::bssScore(const MtkBss &b) const {
     int s = b.rssi;
     if (b.ch > 14) s += 10;
+    if (ticks - b.lastSeen > 15000) s -= 60;
     if (!(b.flags & MTK_BSS_JOINABLE)) s -= 100;
     return s;
 }
@@ -692,15 +708,31 @@ int WTLWireless::scanStart() {
     put16(w + 10, 120);                           // channel_dwell_time
     w += 20;
     put16(w, 10); put16(w + 2, 368);              // UNI_SCAN_SSID
-    w[4] = 1;                                     // wildcard
+    if (scanProbeSsidLen > 0 && scanProbeSsidLen <= 32) {
+        // struct mt76_connac_mcu_scan_ssid: __le32 ssid_len at +0, u8 ssid[32] at +4
+        w[4] = (1u << 0) | (1u << 2);             // SCAN_REQ_SSID_WILDCARD | SCAN_REQ_SSID_SPECIFIED
+        w[5] = 1;                                 // ssids_num
+        put32(w + 8, scanProbeSsidLen);
+        memcpy(w + 12, scanProbeSsid, scanProbeSsidLen);
+        scanProbeSsidLen = 0;
+    } else {
+        w[4] = 1;                                 // wildcard
+    }
     w += 368;
     put16(w, 11); put16(w + 2, 16);               // UNI_SCAN_BSSID
     memset(w + 4, 0xff, 6);
     w += 16;
     put16(w, 12); put16(w + 2, 136);              // UNI_SCAN_CHANNEL
     w[4] = 4;                                     // specified channels
-    w[5] = (uint8_t)n;
-    for (uint32_t k = 0; k < n; k++) { w[8 + 2 * k] = k < n2 ? 1 : 2; w[9 + 2 * k] = ch[k]; }
+    if (scanProbeChan) {
+        w[5] = 1;
+        w[8] = scanProbeChan <= 14 ? 1 : 2;
+        w[9] = scanProbeChan;
+        scanProbeChan = 0;
+    } else {
+        w[5] = (uint8_t)n;
+        for (uint32_t k = 0; k < n; k++) { w[8 + 2 * k] = k < n2 ? 1 : 2; w[9 + 2 * k] = ch[k]; }
+    }
     w += 136;
     put16(w, 14); put16(w + 2, 12);               // UNI_SCAN_MISC
     scanDone = false;

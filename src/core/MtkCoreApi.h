@@ -254,6 +254,9 @@ struct mtk_core_ops_v6 {
     // The channel of the association (get_link_info's channel, bw and center, with the band). Racy off the gate like
     // get_link_info. 0 on success, -2 not associated.
     int (*get_link_chan)(void *core, struct mtk_chan *out);
+    // Start a scan with an optional directed probe SSID and optional single channel (for hidden APs / iPhone Instant Hotspot).
+    // ssid_len == 0 && channel == 0 behaves identically to v2.scan(core).
+    int (*scan_ssid)(void *core, const uint8_t *ssid, uint8_t ssid_len, uint8_t channel);
     // Scan results keep get_bss: the core scans 2.4 and 5 GHz only, so mtk_bss_info.channel is still unambiguous.
     // A band there comes with the 6 GHz scan.
 };

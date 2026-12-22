@@ -388,15 +388,16 @@ void WTLWireless::rxTranslated(const uint8_t *p, uint32_t len, const uint8_t *f,
     bool group = (f[0] & 1) != 0, g4 = (rxd1 & (1u << 19)) && len >= 48;
     uint32_t fmt = le32(p + 16) & 3;                                  // RXD4 payload format: 0 MSDU, 3 first, 2 middle, 1 last
     rxTransLast = secMode | (decrypted ? 0x100u : 0) | (fmt << 12) | (g4 ? 0x10000u : 0) | ((rxd1 & 0xfff) << 20);
+    if (f[12] == 0x88 && f[13] == 0x8e) {                             // EAPOL: 4-way handshake or rekey; never to the front end
+        bool secOk = !portOpen || !tgtRsn || (decrypted && secMode == 4);
+        if (tgtRsn && !group && !memcmp(f + 6, tgtBssid, 6) && secOk) { rxEapol++; secQueueEapol(f + 14, flen - 14); }
+        else rxTransDrop++;
+        return;
+    }
     if (!portOpen) { rxTransDrop++; return; }
     if (tgtRsn) {
         uint32_t want = (group && tgtGroup == 2) ? 2u : 4u;
         if (!decrypted || secMode != want) { rxTransUndec++; rxTransDrop++; return; }
-    }
-    if (f[12] == 0x88 && f[13] == 0x8e) {                             // EAPOL: a rekey, encrypted; never to the front end
-        if (tgtRsn && !group && !memcmp(f + 6, tgtBssid, 6)) { rxEapol++; secQueueEapol(f + 14, flen - 14); }
-        else rxTransDrop++;
-        return;
     }
     if (fmt == 3 && !memcmp(f, kSnap, 6)) { rxTransDrop++; return; }  // forged A-MSDU: an LLC header as destination
     if (!memcmp(f + 6, mac, 6)) { rxOwn++; return; }                  // our broadcast, relayed back by the AP
@@ -914,6 +915,7 @@ const mtk_core_ops_v6 WTLWireless::kOpsV6 = {
       &WTLWireless::opSetMac},
      &WTLWireless::opGetRateInfo, &WTLWireless::opSetCountry},
     &WTLWireless::opGetChipInfo, &WTLWireless::opGetChannels2, &WTLWireless::opGetLinkChan,
+    &WTLWireless::opScanSsid,
 };
 
 IOReturn WTLWireless::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2,
@@ -1252,6 +1254,9 @@ int WTLWireless::opGetLinkInfo(void *core, mtk_link_info *out) {
 
 // v2 (gate held by the caller: a front end on the shared work loop, or runAction)
 int WTLWireless::opScan(void *core) { return static_cast<WTLWireless *>(core)->coreScan(); }
+int WTLWireless::opScanSsid(void *core, const uint8_t *ssid, uint8_t ssidLen, uint8_t channel) {
+    return static_cast<WTLWireless *>(core)->coreScanSsid(ssid, ssidLen, channel);
+}
 int WTLWireless::opResults(void *core, mtk_scan_result *out, uint32_t max, uint32_t *count) {
     if (!out || !count) return -1;
     *count = static_cast<WTLWireless *>(core)->coreResults(out, max);

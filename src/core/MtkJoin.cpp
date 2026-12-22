@@ -46,6 +46,15 @@ inline uint16_t le16(const uint8_t *p) { return (uint16_t)(p[1] << 8 | p[0]); }
 inline void put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 inline void put32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i)); }
 
+// Secondary channel offset (1 = SCA, 3 = SCB, 0 = none) matching IEEE 802.11 / mt7925
+inline uint8_t chanSco(uint8_t ch, uint8_t bw, uint8_t htOp) {
+    if (bw == 0) return 0;
+    if (bw == 1) return (htOp & 3) == 1 ? 1 : (htOp & 3) == 3 ? 3 : 0;
+    if (ch >= 149 && ch <= 161) return (((ch - 149) & 7) == 0) ? 1 : 3;
+    if (ch >= 36 && ch <= 144) return (((ch - 36) & 7) == 0) ? 1 : 3;
+    return 0;
+}
+
 // MCU message: fixed header (4 bytes for BSS_INFO, 8 for STA_REC, tlv count at offset 2) + TLVs
 struct Msg {
     uint8_t b[512];
@@ -180,7 +189,7 @@ int WTLWireless::bssInfo(bool enable) {
         rl[7] = bw;
         rl[8] = rl[9] = htActive ? 2 : 1;      // tx / rx streams (antenna mask 0x3)
         rl[10] = bw ? 4 : 0;                    // ht_op_info: 40 MHz allowed
-        rl[11] = tgtCh < center ? 1 : tgtCh > center ? 3 : 0;   // sco: SCA / SCB
+        rl[11] = chanSco(tgtCh, bw, apHtOp);    // sco: SCA (1) / SCB (3) / none (0)
         rl[12] = tgtCh > 14 ? 2 : 1;
     }
     int rc = uniCmd(UNI_BSS_INFO_UPDATE, m.b, m.n, false, nullptr, 0, nullptr);
@@ -362,14 +371,22 @@ int WTLWireless::roc(bool acquire) {
         rocGrant = false;
         rocStatus = 0xff;
         rocTok++;
+        uint8_t bw = (joinHtPass && apHt) ? chBw : 0;
+        uint8_t center = bw ? chCenter : tgtCh;
+        uint8_t sco = chanSco(tgtCh, bw, apHtOp);
+        // UNI_ROC_ACQUIRE uses FW ENUM_CHANNEL_WIDTH_T: 0 = 20/40 MHz, 1 = 80 MHz
+        uint8_t rocCw = (bw == 2) ? 1u : 0u;
         put16(t, 0);                            // UNI_ROC_ACQUIRE
         put16(t + 2, 24);
         t[4] = BSS_IDX;
         t[5] = rocTok;
         t[6] = tgtCh;
+        t[7] = sco;
         t[8] = tgtCh > 14 ? 2 : 1;
-        t[10] = tgtCh;
-        t[13] = tgtCh;
+        t[9] = rocCw;
+        t[10] = center;
+        t[12] = rocCw;
+        t[13] = center;
         t[15] = 0;                              // reqtype JOIN
         put32(t + 16, 5000);
         t[20] = 0xff;
@@ -505,12 +522,12 @@ bool WTLWireless::joinStart(int idx) {
         devBand = tgtCh > 14 ? 1 : 0;
         devInfo(true);
     }
+    joinHtPass = htOn && apHt;
     setNum("MtkW5ApRates", (uint32_t)apSupp << 8 | apBasic);
     setNum("MtkW5BssAdd", (uint32_t)bssInfo(false));
     setNum("MtkW5StaNone", (uint32_t)staRec(0, true, 0));
     setNum("MtkW5Roc", (uint32_t)roc(true));
     rocHeld = true;
-    joinHtPass = htOn && apHt;
     joinTries = 0;
     joinState = 1;
     joinDeadline = ticks + JOIN_ROC_TICKS;
@@ -632,6 +649,16 @@ void WTLWireless::joinUp() {
 
 void WTLWireless::joinFail(uint32_t result) {
     joinTeardown(linkUp ? REASON_LEAVING : 0);
+    if (result == MTK_JOIN_AUTH_TIMEOUT || result == MTK_JOIN_ASSOC_TIMEOUT) {
+        // Evict unreachable BSSID immediately (e.g. hotspot switched band/channel) so retries pick the live BSS
+        for (int i = 0; i < nBss; i++) {
+            if (!memcmp(bss[i].bssid, tgtBssid, 6)) {
+                if (i != nBss - 1) bss[i] = bss[nBss - 1];
+                nBss--;
+                break;
+            }
+        }
+    }
     lastResult = result;
     joinFailures++;
     cmResult(result);
@@ -680,16 +707,22 @@ int WTLWireless::cmPick() {
     bool bssidSet = false;
     for (int i = 0; i < 6; i++) if (wantBssid[i]) bssidSet = true;
     int best = -1, bestScore = 0;
+    int anyBest = -1, anyBestScore = 0;
     bool seen = false;
     for (int i = 0; i < nBss; i++) {
         const MtkBss &b = bss[i];
         if (b.ssidLen != wantSsidLen || memcmp(b.ssid, wantSsid, wantSsidLen)) continue;
-        if (bssidSet && memcmp(b.bssid, wantBssid, 6)) continue;
-        seen = true;
+        bool bssidMatch = !bssidSet || !memcmp(b.bssid, wantBssid, 6);
+        if (bssidMatch) seen = true;
         if (!bssJoinable(b, wantHasPmk)) continue;
         int s = bssScore(b);
-        if (best < 0 || s > bestScore) { best = i; bestScore = s; }
+        if (bssidMatch) {
+            if (best < 0 || s > bestScore) { best = i; bestScore = s; }
+        } else if (anyBest < 0 || s > anyBestScore) {
+            anyBest = i; anyBestScore = s;
+        }
     }
+    if (best < 0 && anyBest >= 0) return anyBest;
     if (best < 0) lastResult = seen ? MTK_JOIN_SECURITY : MTK_JOIN_NOT_FOUND;
     return best;
 }
@@ -835,6 +868,25 @@ void WTLWireless::cmService() {
 // These only set flags and copy data; the tick does the firmware work, so the caller never sleeps in uniCmd.
 int WTLWireless::coreScan() {
     if (fwDead || !timer) return -2;
+    if (joinState != 0 && joinState != 5 && scanEverDone) return -3;
+    scanProbeSsidLen = 0;
+    scanProbeChan = 0;
+    scanWanted = true;
+    userScanPending = true;
+    return 0;
+}
+
+int WTLWireless::coreScanSsid(const uint8_t *ssid, uint8_t ssidLen, uint8_t channel) {
+    if (fwDead || !timer) return -2;
+    if (joinState != 0 && joinState != 5 && (!ssid || !ssidLen) && !channel && scanEverDone) return -3;
+    if (ssid && ssidLen > 0 && ssidLen <= 32) {
+        bzero(scanProbeSsid, sizeof(scanProbeSsid));
+        memcpy(scanProbeSsid, ssid, ssidLen);
+        scanProbeSsidLen = ssidLen;
+    } else {
+        scanProbeSsidLen = 0;
+    }
+    scanProbeChan = channel;
     scanWanted = true;
     userScanPending = true;
     return 0;
@@ -866,6 +918,7 @@ int WTLWireless::coreJoin(const mtk_join_params *p) {
     cmFails = 0;
     rejoinAt = ticks;
     rejoinPending = false;
+    disconnectPending = false;
     lastResult = MTK_JOIN_PENDING;
     if (joinState) switchPending = true;
     cmKick = true;

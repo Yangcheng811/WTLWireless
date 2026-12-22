@@ -305,9 +305,18 @@ void WTLWirelessNativeIf::postEvent(uint32_t code, void *data, unsigned long len
     if (ctl) ctl->postMessage(this, code, data, length, true);
 }
 
-IOReturn WTLWirelessNativeIf::gatedScan(OSObject *owner, void *rc, void *, void *, void *) {
+IOReturn WTLWirelessNativeIf::gatedScan(OSObject *owner, void *rc, void *ssid, void *metaPtr, void *) {
     WTLWirelessNativeIf *self = OSDynamicCast(WTLWirelessNativeIf, owner);
-    *(int *)rc = (self && self->ops && self->core) ? self->ops->v2.scan(self->core) : -2;
+    const uint16_t meta = metaPtr ? *(uint16_t *)metaPtr : 0;
+    const uint8_t slen = (uint8_t)(meta & 0xff);
+    const uint8_t ch = (uint8_t)((meta >> 8) & 0xff);
+    if (!self || !self->ops || !self->core) {
+        *(int *)rc = -2;
+    } else if ((slen > 0 || ch > 0) && self->ops6 && self->ops6->scan_ssid) {
+        *(int *)rc = self->ops6->scan_ssid(self->core, (const uint8_t *)ssid, slen, ch);
+    } else {
+        *(int *)rc = self->ops->v2.scan(self->core);
+    }
     return kIOReturnSuccess;
 }
 
@@ -330,18 +339,49 @@ IOReturn WTLWirelessNativeIf::setWCL_SCAN_REQ(apple80211ScanRequest *d) {
     if (!bound || !ops || !core || !coreLoop) return kIOReturnNotReady;
     uint32_t ssidLen = load<uint32_t>(d, 0x1c);
     if (ssidLen > 32) return kIOReturnBadArgument;
+    uint8_t reqSsid[32] = {};
+    uint8_t reqSsidLen = (uint8_t)ssidLen;
+    if (reqSsidLen) {
+        memcpy(reqSsid, (const uint8_t *)d + 0x20, reqSsidLen);
+    } else {
+        // When capabilities[9] bit 1 is set, airportd writes SCAN_SSID_LIST (used for Instant Hotspot)
+        // to +0x1318 count, +0x131c entries (10 x 0x38: +0 version==1, +4 len, +8 ssid).
+        uint32_t listCount = load<uint32_t>(d, 0x1318);
+        if (listCount > 10) listCount = 10;
+        for (uint32_t i = 0; i < listCount; i++) {
+            size_t off = 0x131c + (size_t)i * 0x38;
+            uint32_t ver = load<uint32_t>(d, off);
+            uint32_t len = load<uint32_t>(d, off + 4);
+            if (ver == 1 && len > 0 && len <= 32) {
+                reqSsidLen = (uint8_t)len;
+                memcpy(reqSsid, (const uint8_t *)d + off + 8, reqSsidLen);
+                break;
+            }
+        }
+    }
+    // Single-channel fast path (e.g. Instant Hotspot on channel 149): +0x54 count, +0x58 apple80211_channel (12B).
+    uint8_t reqChan = 0;
+    uint32_t chCount = load<uint32_t>(d, 0x54);
+    if (reqSsidLen > 0 && chCount == 1) {
+        uint32_t ch = load<uint32_t>(d, 0x58 + 4);
+        uint32_t fl = load<uint32_t>(d, 0x58 + 8);
+        if (ch > 0 && ch <= 165 && !(fl & 0x2000)) reqChan = (uint8_t)ch;
+    }
+    uint16_t scanMeta = (uint16_t)(reqSsidLen | ((uint16_t)reqChan << 8));
     int rc = -2;
-    if (coreLoop->runAction(gatedScan, this, &rc) != kIOReturnSuccess) rc = -2;
+    if (coreLoop->runAction(gatedScan, this, &rc, reqSsid, &scanMeta) != kIOReturnSuccess) rc = -2;
     IOLockLock(lock);
+    // Only filter delivered results when the caller explicitly set single-SSID at +0x1c;
+    // SCAN_SSID_LIST (+0x1318) is probed alongside wildcard scans and must NOT filter out visible networks!
     scanSsidLen = (uint8_t)ssidLen;
-    memcpy(scanSsid, (const uint8_t *)d + 0x20, ssidLen);
+    if (ssidLen) memcpy(scanSsid, (const uint8_t *)d + 0x20, ssidLen);
     scanDone = false;
     scanActive = true;
     scanDeliverNow = rc != 0;           // not started: the cache is what there is, delivered on the next poll, never here
     scanPolls = 0;
     scansRequested++;
     IOLockUnlock(lock);
-    if (scanTraced++ < 6) nativeTrace(ctl, "scan:request rc=%d ssidLen=%u", rc, ssidLen);
+    if (scanTraced++ < 12) nativeTrace(ctl, "scan:request rc=%d ssidLen=%u probeLen=%u ch=%u", rc, ssidLen, reqSsidLen, reqChan);
     return kIOReturnSuccess;
 }
 
