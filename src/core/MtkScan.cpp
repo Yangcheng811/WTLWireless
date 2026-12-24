@@ -33,7 +33,7 @@ inline uint32_t mibScr1(int b) { return (b ? 0x820fd000 : 0x820ed000) + 0x004; }
 inline uint32_t dmaDcr0(int b) { return b ? 0x820f7000 : 0x820e7000; }
 inline uint32_t wtbloffRscr(int b) { return (b ? 0x820f9000 : 0x820e9000) + 0x008; }
 constexpr uint32_t CHAN_NO_IR = 1u << 1, CHAN_RADAR = 1u << 3;   // cfg80211 ieee80211_channel_flags
-constexpr uint32_t SCAN_SETTLE_TICKS = 500, SCAN_TIMEOUT_TICKS = 20000, BSS_AGE_TICKS = 60000;
+constexpr uint32_t SCAN_SETTLE_TICKS = 100, SCAN_TIMEOUT_TICKS = 20000, BSS_AGE_TICKS = 60000;
 constexpr int UNICMD_DEAD_AFTER = 3;           // consecutive command timeouts before the firmware counts as dead
 
 inline uint32_t le32(const uint8_t *p) { return (uint32_t)p[3] << 24 | (uint32_t)p[2] << 16 | (uint32_t)p[1] << 8 | p[0]; }
@@ -701,6 +701,36 @@ int WTLWireless::scanStart() {
     bzero(sc, sizeof(sc));
     uint8_t ch[48];
     uint32_t n2, n = domainChannels(ch, nullptr, &n2);
+    uint8_t scanCh[48];
+    uint32_t scanN = 0;
+    if (scanProbeChanCount > 0) {
+        for (uint32_t i = 0; i < scanProbeChanCount && scanN < 48; i++) {
+            uint8_t req = scanProbeChans[i];
+            bool inDom = false;
+            for (uint32_t k = 0; k < n; k++) {
+                if (ch[k] == req) { inDom = true; break; }
+            }
+            if (!inDom) continue;
+            bool dup = false;
+            for (uint32_t j = 0; j < scanN; j++) {
+                if (scanCh[j] == req) { dup = true; break; }
+            }
+            if (!dup) scanCh[scanN++] = req;
+        }
+        scanProbeChanCount = 0;
+    } else if (scanProbeChan) {
+        scanCh[0] = scanProbeChan;
+        scanN = 1;
+        scanProbeChan = 0;
+    }
+    if (!scanN) {
+        scanN = n;
+        for (uint32_t k = 0; k < n; k++) scanCh[k] = ch[k];
+    }
+    bool hasDfs = false;
+    for (uint32_t k = 0; k < scanN; k++) {
+        if (isDfs(scanCh[k])) { hasDfs = true; break; }
+    }
     uint8_t *w = sc;
     scanSeq = (uint8_t)((scanSeq % 0x7f) + 1);
     bssGen++;
@@ -710,8 +740,8 @@ int WTLWireless::scanStart() {
     w[4] = 1;                                     // active (the firmware stays passive on NO_IR channels)
     w[5] = 2;                                     // probe_req_num
     w[6] = 1u << 5;                               // SCAN_FUNC_SPLIT_SCAN
-    put16(w + 8, 60);                             // channel_min_dwell_time
-    put16(w + 10, 120);                           // channel_dwell_time
+    put16(w + 8, hasDfs ? 60 : 40);               // channel_min_dwell_time
+    put16(w + 10, hasDfs ? 110 : 80);             // channel_dwell_time
     w += 20;
     put16(w, 10); put16(w + 2, 368);              // UNI_SCAN_SSID
     if (scanProbeSsidLen > 0 && scanProbeSsidLen <= 32) {
@@ -730,15 +760,8 @@ int WTLWireless::scanStart() {
     w += 16;
     put16(w, 12); put16(w + 2, 136);              // UNI_SCAN_CHANNEL
     w[4] = 4;                                     // specified channels
-    if (scanProbeChan) {
-        w[5] = 1;
-        w[8] = scanProbeChan <= 14 ? 1 : 2;
-        w[9] = scanProbeChan;
-        scanProbeChan = 0;
-    } else {
-        w[5] = (uint8_t)n;
-        for (uint32_t k = 0; k < n; k++) { w[8 + 2 * k] = k < n2 ? 1 : 2; w[9 + 2 * k] = ch[k]; }
-    }
+    w[5] = (uint8_t)scanN;
+    for (uint32_t k = 0; k < scanN; k++) { w[8 + 2 * k] = scanCh[k] <= 14 ? 1 : 2; w[9 + 2 * k] = scanCh[k]; }
     w += 136;
     put16(w, 14); put16(w + 2, 12);               // UNI_SCAN_MISC
     scanDone = false;

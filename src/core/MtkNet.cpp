@@ -927,7 +927,7 @@ const mtk_core_ops_v6 WTLWireless::kOpsV6 = {
       &WTLWireless::opSetMac},
      &WTLWireless::opGetRateInfo, &WTLWireless::opSetCountry},
     &WTLWireless::opGetChipInfo, &WTLWireless::opGetChannels2, &WTLWireless::opGetLinkChan,
-    &WTLWireless::opScanSsid, &WTLWireless::opJoinEx,
+    &WTLWireless::opScanSsid, &WTLWireless::opJoinEx, &WTLWireless::opScanEx,
 };
 
 IOReturn WTLWireless::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2,
@@ -1268,6 +1268,9 @@ int WTLWireless::opGetLinkInfo(void *core, mtk_link_info *out) {
 int WTLWireless::opScan(void *core) { return static_cast<WTLWireless *>(core)->coreScan(); }
 int WTLWireless::opScanSsid(void *core, const uint8_t *ssid, uint8_t ssidLen, uint8_t channel) {
     return static_cast<WTLWireless *>(core)->coreScanSsid(ssid, ssidLen, channel);
+}
+int WTLWireless::opScanEx(void *core, const mtk_scan_params *p) {
+    return static_cast<WTLWireless *>(core)->coreScanEx(p);
 }
 int WTLWireless::opResults(void *core, mtk_scan_result *out, uint32_t max, uint32_t *count) {
     if (!out || !count) return -1;

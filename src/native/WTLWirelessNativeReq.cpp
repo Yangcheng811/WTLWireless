@@ -363,15 +363,15 @@ void WTLWirelessNativeIf::postEvent(uint32_t code, void *data, unsigned long len
     if (ctl) ctl->postMessage(this, code, data, length, true);
 }
 
-IOReturn WTLWirelessNativeIf::gatedScan(OSObject *owner, void *rc, void *ssid, void *metaPtr, void *) {
+IOReturn WTLWirelessNativeIf::gatedScan(OSObject *owner, void *rc, void *params, void *, void *) {
     WTLWirelessNativeIf *self = OSDynamicCast(WTLWirelessNativeIf, owner);
-    const uint16_t meta = metaPtr ? *(uint16_t *)metaPtr : 0;
-    const uint8_t slen = (uint8_t)(meta & 0xff);
-    const uint8_t ch = (uint8_t)((meta >> 8) & 0xff);
+    const mtk_scan_params *p = (const mtk_scan_params *)params;
     if (!self || !self->ops || !self->core) {
         *(int *)rc = -2;
-    } else if ((slen > 0 || ch > 0) && self->ops6 && self->ops6->scan_ssid) {
-        *(int *)rc = self->ops6->scan_ssid(self->core, (const uint8_t *)ssid, slen, ch);
+    } else if (p && self->ops6 && self->ops6->scan_ex) {
+        *(int *)rc = self->ops6->scan_ex(self->core, p);
+    } else if (p && (p->ssid_len > 0 || p->n_channels == 1) && self->ops6 && self->ops6->scan_ssid) {
+        *(int *)rc = self->ops6->scan_ssid(self->core, p->ssid, p->ssid_len, p->n_channels == 1 ? p->channels[0] : 0);
     } else {
         *(int *)rc = self->ops->v2.scan(self->core);
     }
@@ -417,17 +417,33 @@ IOReturn WTLWirelessNativeIf::setWCL_SCAN_REQ(apple80211ScanRequest *d) {
             }
         }
     }
-    // Single-channel fast path (e.g. Instant Hotspot on channel 149): +0x54 count, +0x58 apple80211_channel (12B).
-    uint8_t reqChan = 0;
+    // Honor macOS requested channel list (+0x54 count, +0x58 apple80211_channel[count], 12B each) so targeted
+    // 3-channel / 11-channel / non-DFS scans finish in ~0.3-2.0s instead of running a 7.5s full-domain DFS scan
+    // that starves AWDL ROC on cold boot.
+    mtk_scan_params scanParams = {};
+    scanParams.size = sizeof(scanParams);
+    scanParams.ssid_len = reqSsidLen;
+    if (reqSsidLen) memcpy(scanParams.ssid, reqSsid, reqSsidLen);
     uint32_t chCount = load<uint32_t>(d, 0x54);
-    if (reqSsidLen > 0 && chCount == 1) {
-        uint32_t ch = load<uint32_t>(d, 0x58 + 4);
-        uint32_t fl = load<uint32_t>(d, 0x58 + 8);
-        if (ch > 0 && ch <= 165 && !(fl & 0x2000)) reqChan = (uint8_t)ch;
+    uint32_t capped = chCount > 128 ? 128 : chCount;
+    for (uint32_t i = 0; i < capped && scanParams.n_channels < sizeof(scanParams.channels); i++) {
+        size_t off = 0x58 + (size_t)i * 12;
+        uint32_t ch = load<uint32_t>(d, off + 4);
+        uint32_t fl = load<uint32_t>(d, off + 8);
+        if (ch == 0 || ch > 165 || (fl & 0x2000)) continue; // skip 6 GHz / invalid
+        bool dup = false;
+        for (uint8_t j = 0; j < scanParams.n_channels; j++) {
+            if (scanParams.channels[j] == (uint8_t)ch) { dup = true; break; }
+        }
+        if (!dup) scanParams.channels[scanParams.n_channels++] = (uint8_t)ch;
     }
-    uint16_t scanMeta = (uint16_t)(reqSsidLen | ((uint16_t)reqChan << 8));
     int rc = -2;
-    if (coreLoop->runAction(gatedScan, this, &rc, reqSsid, &scanMeta) != kIOReturnSuccess) rc = -2;
+    if (chCount > 0 && scanParams.n_channels == 0) {
+        // 6 GHz-only scan on a 2.4/5 GHz driver: answer immediately from cache without a full-domain hardware scan.
+        rc = -1;
+    } else if (coreLoop->runAction(gatedScan, this, &rc, &scanParams) != kIOReturnSuccess) {
+        rc = -2;
+    }
     IOLockLock(lock);
     // Only filter delivered results when the caller explicitly set single-SSID at +0x1c;
     // SCAN_SSID_LIST (+0x1318) is probed alongside wildcard scans and must NOT filter out visible networks!
@@ -439,7 +455,9 @@ IOReturn WTLWirelessNativeIf::setWCL_SCAN_REQ(apple80211ScanRequest *d) {
     scanPolls = 0;
     scansRequested++;
     IOLockUnlock(lock);
-    if (scanTraced++ < 12) nativeTrace(ctl, "scan:request rc=%d ssidLen=%u probeLen=%u ch=%u", rc, ssidLen, reqSsidLen, reqChan);
+    if (scanTraced++ < 12)
+        nativeTrace(ctl, "scan:request rc=%d ssidLen=%u probeLen=%u nch=%u ch0=%u", rc, ssidLen, reqSsidLen,
+                    scanParams.n_channels, scanParams.n_channels ? scanParams.channels[0] : 0);
     return kIOReturnSuccess;
 }
 

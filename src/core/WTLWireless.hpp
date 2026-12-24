@@ -185,6 +185,7 @@ private:
     void cmResult(uint32_t result);
     int coreScan();
     int coreScanSsid(const uint8_t *ssid, uint8_t ssidLen, uint8_t channel);
+    int coreScanEx(const mtk_scan_params *p);
     int coreJoin(const mtk_join_params *p);
     int coreJoinEx(const mtk_join_params_ex *p);
     int coreDisconnect();
@@ -255,6 +256,7 @@ private:
     static void feFallbackThread(void *owner, void *);
     static int opScan(void *core);
     static int opScanSsid(void *core, const uint8_t *ssid, uint8_t ssidLen, uint8_t channel);
+    static int opScanEx(void *core, const mtk_scan_params *p);
     static int opResults(void *core, mtk_scan_result *out, uint32_t max, uint32_t *count);
     static int opJoin(void *core, const mtk_join_params *p);
     static int opJoinEx(void *core, const mtk_join_params_ex *p);
@@ -374,6 +376,8 @@ private:
     uint8_t scanProbeSsid[32] = {};
     uint8_t scanProbeSsidLen = 0;
     uint8_t scanProbeChan = 0;
+    uint8_t scanProbeChans[48] = {};
+    uint8_t scanProbeChanCount = 0;
     uint8_t scanSeq = 0;
     uint8_t devBand = 0;                       // MTK_Q_BAND_IDX chips: band_idx of the DEV_INFO record (0 2.4 GHz, 1 5 and 6 GHz)
     bool userScanPending = false;              // a userspace scan: the auto-open fallback waits for its outcome

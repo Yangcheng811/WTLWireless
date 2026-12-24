@@ -1042,6 +1042,7 @@ int WTLWireless::coreScan() {
     if (joinState != 0 && joinState != 5 && scanEverDone) return -3;
     scanProbeSsidLen = 0;
     scanProbeChan = 0;
+    scanProbeChanCount = 0;
     scanWanted = true;
     userScanPending = true;
     return 0;
@@ -1058,6 +1059,26 @@ int WTLWireless::coreScanSsid(const uint8_t *ssid, uint8_t ssidLen, uint8_t chan
         scanProbeSsidLen = 0;
     }
     scanProbeChan = channel;
+    scanProbeChanCount = 0;
+    scanWanted = true;
+    userScanPending = true;
+    return 0;
+}
+
+int WTLWireless::coreScanEx(const mtk_scan_params *p) {
+    if (!p || p->size < sizeof(mtk_scan_params) || p->ssid_len > 32 || p->n_channels > sizeof(scanProbeChans)) return -1;
+    if (fwDead || !timer) return -2;
+    if (joinState != 0 && joinState != 5 && !p->ssid_len && !p->n_channels && scanEverDone) return -3;
+    if (p->ssid_len > 0) {
+        bzero(scanProbeSsid, sizeof(scanProbeSsid));
+        memcpy(scanProbeSsid, p->ssid, p->ssid_len);
+        scanProbeSsidLen = p->ssid_len;
+    } else {
+        scanProbeSsidLen = 0;
+    }
+    scanProbeChan = 0;
+    scanProbeChanCount = p->n_channels;
+    if (p->n_channels > 0) memcpy(scanProbeChans, p->channels, p->n_channels);
     scanWanted = true;
     userScanPending = true;
     return 0;

@@ -259,6 +259,15 @@ struct mtk_join_params_ex {
     uint8_t  pass[64];          // raw UTF-8 passphrase when key_type == MTK_KEY_PASSPHRASE
 };
 
+struct mtk_scan_params {
+    uint32_t size;              // sizeof(struct mtk_scan_params)
+    uint8_t  ssid_len;          // 0..32 (optional directed probe SSID)
+    uint8_t  n_channels;        // 0 = full domain scan; 1..48 = scan only these primary channels
+    uint8_t  _pad[2];
+    uint8_t  ssid[32];
+    uint8_t  channels[48];      // primary 20 MHz channel numbers (1..14 or 36..165)
+};
+
 struct mtk_core_ops_v6 {
     struct mtk_core_ops_v5 v5;
     // Fill *out up to out->size bytes. Any thread: constant after start. 0 on success.
@@ -274,6 +283,8 @@ struct mtk_core_ops_v6 {
     int (*scan_ssid)(void *core, const uint8_t *ssid, uint8_t ssid_len, uint8_t channel);
     // Join with open, PMK, or raw passphrase (WPA3-SAE H2E/H&P + PMF, WPA2-PSK, WPA2-PSK-SHA256). Gate held.
     int (*join_ex)(void *core, const struct mtk_join_params_ex *p);
+    // Start a scan with optional directed probe SSID and optional channel list (1..48 primary channels). Gate held.
+    int (*scan_ex)(void *core, const struct mtk_scan_params *p);
     // Scan results keep get_bss: the core scans 2.4 and 5 GHz only, so mtk_bss_info.channel is still unambiguous.
     // A band there comes with the 6 GHz scan.
 };
