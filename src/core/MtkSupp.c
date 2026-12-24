@@ -17,9 +17,54 @@ size_t mtk_rsn_ie_psk(uint8_t *o, uint8_t group) {
     return sizeof(t);
 }
 
-void mtk_supp_init(struct mtk_supp *s, const struct mtk_supp_ops *ops, const uint8_t pmk[32], const uint8_t aa[6],
-                   const uint8_t spa[6], const uint8_t *own_ie, size_t own_ie_len, const uint8_t *ap_ie,
-                   size_t ap_ie_len) {
+size_t mtk_rsn_ie_psk_pmf(uint8_t *o, uint8_t group) {
+    static const uint8_t t[28] = {
+        0x30, 26,
+        0x01, 0x00,                               // version 1
+        0x00, 0x0f, 0xac, 0x04,                   // group cipher (patched below)
+        0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,       // pairwise: CCMP-128
+        0x01, 0x00, 0x00, 0x0f, 0xac, 0x02,       // AKM: WPA2-PSK
+        0x80, 0x00,                               // RSN caps: MFPC=1, MFPR=0
+        0x00, 0x00,                               // PMKID count = 0
+        0x00, 0x0f, 0xac, 0x06                    // group management cipher: BIP-CMAC-128
+    };
+    memcpy(o, t, sizeof(t));
+    o[7] = group;
+    return sizeof(t);
+}
+
+size_t mtk_rsn_ie_psk256(uint8_t *o, uint8_t group) {
+    size_t n = mtk_rsn_ie_sae(o, group);
+    o[19] = 0x06;                                 // AKM: PSK-SHA256 (00-0F-AC:6)
+    return n;
+}
+
+size_t mtk_rsn_ie_sae(uint8_t *o, uint8_t group) {
+    static const uint8_t t[28] = {
+        0x30, 26,
+        0x01, 0x00,                               // version 1
+        0x00, 0x0f, 0xac, 0x04,                   // group cipher (patched below)
+        0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,       // pairwise: CCMP-128
+        0x01, 0x00, 0x00, 0x0f, 0xac, 0x08,       // AKM: WPA3-SAE (00-0F-AC:8)
+        0xc0, 0x00,                               // RSN caps: MFPC=1 | MFPR=1
+        0x00, 0x00,                               // PMKID count = 0
+        0x00, 0x0f, 0xac, 0x06                    // group management cipher: BIP-CMAC-128
+    };
+    memcpy(o, t, sizeof(t));
+    o[7] = group;
+    return sizeof(t);
+}
+
+size_t mtk_rsnxe_h2e(uint8_t *o) {
+    o[0] = 0xf4;                                  // Tag 244: RSN Extension
+    o[1] = 0x01;                                  // Length 1
+    o[2] = 0x20;                                  // Bit 5: SAE Hash-to-Element
+    return 3;
+}
+
+void mtk_supp_init_ex(struct mtk_supp *s, const struct mtk_supp_ops *ops, const uint8_t pmk[32], const uint8_t aa[6],
+                      const uint8_t spa[6], const uint8_t *own_ie, size_t own_ie_len, const uint8_t *ap_ie,
+                      size_t ap_ie_len, uint8_t akm) {
     mtk_zero(s, sizeof(*s));
     s->ops = *ops;
     memcpy(s->pmk, pmk, 32);
@@ -33,7 +78,17 @@ void mtk_supp_init(struct mtk_supp *s, const struct mtk_supp_ops *ops, const uin
     s->ap_ie_len = ap_ie_len;
     s->renew_snonce = 1;
     s->eapol_ver = 2;
+    s->akm = akm ? akm : MTK_AKM_PSK;
+    if (s->akm == MTK_AKM_SAE)         s->key_desc_ver = 0;
+    else if (s->akm == MTK_AKM_PSK256) s->key_desc_ver = 3;
+    else                               s->key_desc_ver = 2;
     s->state = MTK_SUPP_WAIT_M1;
+}
+
+void mtk_supp_init(struct mtk_supp *s, const struct mtk_supp_ops *ops, const uint8_t pmk[32], const uint8_t aa[6],
+                   const uint8_t spa[6], const uint8_t *own_ie, size_t own_ie_len, const uint8_t *ap_ie,
+                   size_t ap_ie_len) {
+    mtk_supp_init_ex(s, ops, pmk, aa, spa, own_ie, own_ie_len, ap_ie, ap_ie_len, MTK_AKM_PSK);
 }
 
 void mtk_supp_clear(struct mtk_supp *s) {
@@ -56,28 +111,37 @@ static size_t build(struct mtk_supp *s, uint8_t *out, uint16_t info, const uint8
     return (size_t)MTK_EAPOL_HDR + dlen;
 }
 
+static int use_sha256_cmac(const struct mtk_supp *s) {
+    return s->akm == MTK_AKM_SAE || s->akm == MTK_AKM_PSK256;
+}
+
 static int send_signed(struct mtk_supp *s, uint8_t *f, size_t n, const uint8_t kck[16], int protect) {
     uint8_t mic[16];
-    mtk_eapol_mic(kck, f, n, MTK_EAPOL_MIC, mic);
+    if (use_sha256_cmac(s)) mtk_eapol_mic_cmac(kck, f, n, MTK_EAPOL_MIC, mic);
+    else                    mtk_eapol_mic(kck, f, n, MTK_EAPOL_MIC, mic);
     memcpy(f + MTK_EAPOL_MIC, mic, 16);
     int rc = s->ops.send_eapol(s->ops.ctx, f, n, protect);
     mtk_zero(f, n);
     return rc ? MTK_SUPP_ERR_SEND : 0;
 }
 
-static int mic_ok(const uint8_t kck[16], const uint8_t *f, size_t n) {
+static int mic_ok(const struct mtk_supp *s, const uint8_t kck[16], const uint8_t *f, size_t n) {
     uint8_t mic[16];
-    mtk_eapol_mic(kck, f, n, MTK_EAPOL_MIC, mic);
+    if (use_sha256_cmac(s)) mtk_eapol_mic_cmac(kck, f, n, MTK_EAPOL_MIC, mic);
+    else                    mtk_eapol_mic(kck, f, n, MTK_EAPOL_MIC, mic);
     int ok = mtk_ct_equal(mic, f + MTK_EAPOL_MIC, 16);
     mtk_zero(mic, sizeof(mic));
     return ok;
 }
 
-// Key data elements / KDEs: the first RSN element and the GTK KDE (00-0F-AC:1). Returns 0 when well formed.
+// Key data elements / KDEs: the first RSN element, the GTK KDE (00-0F-AC:1), and optional IGTK KDE (00-0F-AC:9).
+// Returns 0 when well formed.
 static int parse_kd(const uint8_t *kd, size_t n, const uint8_t **rsn, size_t *rsnlen, const uint8_t **gtk,
-                    size_t *gtklen, int *keyid) {
+                    size_t *gtklen, int *keyid, const uint8_t **igtk, size_t *igtklen, int *igtkid,
+                    const uint8_t **igtk_ipn) {
     const uint8_t *e = kd, *end = kd + n;
     *rsn = NULL; *rsnlen = 0; *gtk = NULL; *gtklen = 0; *keyid = 0;
+    *igtk = NULL; *igtklen = 0; *igtkid = 0; *igtk_ipn = NULL;
     while (e + 2 <= end) {
         if (e[0] == 0xdd && (e[1] == 0 || e + 2 + e[1] > end)) break;   // padding (0xdd 00 ...)
         if (e + 2 + e[1] > end) return -1;
@@ -87,6 +151,12 @@ static int parse_kd(const uint8_t *kd, size_t n, const uint8_t **rsn, size_t *rs
             *keyid = e[6] & 3;
             *gtk = e + 8;
             *gtklen = (size_t)e[1] - 6;
+        } else if (e[0] == 0xdd && e[1] >= 12 && e[2] == 0x00 && e[3] == 0x0f && e[4] == 0xac && e[5] == 9) {
+            if (e[1] < 12 + 16) return -1;
+            *igtkid = (int)((uint16_t)e[6] | ((uint16_t)e[7] << 8));
+            *igtk_ipn = e + 8;
+            *igtk = e + 14;
+            *igtklen = (size_t)e[1] - 12;
         }
         e += 2 + e[1];
     }
@@ -110,6 +180,24 @@ static int install_gtk(struct mtk_supp *s, int keyid, const uint8_t *gtk, size_t
     return 0;
 }
 
+static int install_igtk(struct mtk_supp *s, int keyid, const uint8_t *igtk, size_t igtklen, const uint8_t ipn[6]) {
+    if (!igtk) return 0;
+    if (igtklen != 16 || (keyid != 4 && keyid != 5)) return MTK_SUPP_ERR_KEYDATA;
+    if (s->igtk_installed && s->igtk_id == keyid && s->igtk_len == igtklen &&
+        mtk_ct_equal(s->igtk_inst, igtk, igtklen)) {
+        s->reinstall_skipped++;
+        return 0;
+    }
+    if (s->ops.install_igtk && s->ops.install_igtk(s->ops.ctx, keyid, igtk, igtklen, ipn))
+        return MTK_SUPP_ERR_INSTALL;
+    memcpy(s->igtk_inst, igtk, igtklen);
+    s->igtk_len = igtklen;
+    s->igtk_installed = 1;
+    s->igtk_id = keyid;
+    s->igtk_installs++;
+    return 0;
+}
+
 static int fail(struct mtk_supp *s, int e) {
     s->last_error = e;
     if (e == MTK_SUPP_ERR_MIC) s->bad_mic++;
@@ -125,11 +213,13 @@ static int rx_m1(struct mtk_supp *s, const uint8_t *f, const uint8_t *replay) {
         s->renew_snonce = 0;
     }
     memcpy(s->anonce, f + 17, 32);
-    mtk_wpa_ptk(s->pmk, s->aa, s->spa, s->anonce, s->snonce, s->tptk);
+    if (use_sha256_cmac(s)) mtk_wpa_ptk_sha256(s->pmk, s->aa, s->spa, s->anonce, s->snonce, s->tptk);
+    else                    mtk_wpa_ptk(s->pmk, s->aa, s->spa, s->anonce, s->snonce, s->tptk);
     s->tptk_set = 1;
     s->m1++;
     uint8_t out[MTK_EAPOL_HDR + 64];
-    size_t n = build(s, out, 0x0100 | MTK_KI_PAIRWISE | 2, replay, s->snonce, s->own_ie, (uint16_t)s->own_ie_len);
+    size_t n = build(s, out, (uint16_t)(0x0100 | MTK_KI_PAIRWISE | s->key_desc_ver), replay, s->snonce, s->own_ie,
+                     (uint16_t)s->own_ie_len);
     int rc = send_signed(s, out, n, s->tptk, s->tk_installed);   // a PTK rekey goes out under the current PTK
     if (rc) return fail(s, rc);
     s->m2++;
@@ -140,7 +230,7 @@ static int rx_m1(struct mtk_supp *s, const uint8_t *f, const uint8_t *replay) {
 static int rx_m3(struct mtk_supp *s, const uint8_t *f, size_t n, uint16_t info, const uint8_t *replay) {
     if (!s->tptk_set) return fail(s, MTK_SUPP_DROP);
     if (!mtk_ct_equal(f + 17, s->anonce, 32)) return fail(s, MTK_SUPP_DROP);   // ANonce differs from message 1
-    if (!mic_ok(s->tptk, f, n)) return fail(s, MTK_SUPP_ERR_MIC);
+    if (!mic_ok(s, s->tptk, f, n)) return fail(s, MTK_SUPP_ERR_MIC);
     memcpy(s->rx_replay, replay, 8);                        // verified: from now on counters must exceed this
     s->rx_replay_set = 1;
     s->m3++;
@@ -149,12 +239,16 @@ static int rx_m3(struct mtk_supp *s, const uint8_t *f, size_t n, uint16_t info, 
     uint8_t kd[MTK_EAPOL_MAX];
     if (dlen < 24 || dlen % 8 || dlen > sizeof(kd) + 8 || MTK_EAPOL_HDR + dlen > n) return fail(s, MTK_SUPP_ERR_KEYDATA);
     if (mtk_aes128_unwrap(s->tptk + 16, f + MTK_EAPOL_HDR, dlen, kd)) return fail(s, MTK_SUPP_ERR_KEYDATA);
-    const uint8_t *rsn, *gtk;
-    size_t rsnlen, gtklen;
-    int keyid, rc;
-    if (parse_kd(kd, dlen - 8, &rsn, &rsnlen, &gtk, &gtklen, &keyid)) { rc = MTK_SUPP_ERR_KEYDATA; goto out; }
+    const uint8_t *rsn, *gtk, *igtk, *igtk_ipn;
+    size_t rsnlen, gtklen, igtklen;
+    int keyid, igtkid, rc;
+    if (parse_kd(kd, dlen - 8, &rsn, &rsnlen, &gtk, &gtklen, &keyid, &igtk, &igtklen, &igtkid, &igtk_ipn)) {
+        rc = MTK_SUPP_ERR_KEYDATA;
+        goto out;
+    }
     if (s->ap_ie_len && (!rsn || rsnlen != s->ap_ie_len || memcmp(rsn, s->ap_ie, rsnlen))) { rc = MTK_SUPP_ERR_IE; goto out; }
     if (!gtk || !gtk_len_ok(gtklen)) { rc = MTK_SUPP_ERR_KEYDATA; goto out; }
+    if (igtk && (igtklen != 16 || (igtkid != 4 && igtkid != 5))) { rc = MTK_SUPP_ERR_KEYDATA; goto out; }
 
     // message 4, then the keys
     {
@@ -162,7 +256,8 @@ static int rx_m3(struct mtk_supp *s, const uint8_t *f, size_t n, uint16_t info, 
         memcpy(s->ptk, s->tptk, 48);
         s->ptk_set = 1;
         uint8_t out[MTK_EAPOL_HDR];
-        size_t on = build(s, out, 0x0100 | MTK_KI_SECURE | MTK_KI_PAIRWISE | 2, replay, NULL, NULL, 0);
+        size_t on = build(s, out, (uint16_t)(0x0100 | MTK_KI_SECURE | MTK_KI_PAIRWISE | s->key_desc_ver), replay, NULL,
+                          NULL, 0);
         if ((rc = send_signed(s, out, on, s->ptk, protect))) goto out;
         s->m4++;
     }
@@ -175,6 +270,7 @@ static int rx_m3(struct mtk_supp *s, const uint8_t *f, size_t n, uint16_t info, 
         s->ptk_installs++;
     }
     if ((rc = install_gtk(s, keyid, gtk, gtklen, f + 65))) goto out;
+    if ((rc = install_igtk(s, igtkid, igtk, igtklen, igtk_ipn))) goto out;
     s->state = MTK_SUPP_DONE;
     s->renew_snonce = 1;
     rc = MTK_SUPP_OK_DONE;
@@ -185,7 +281,7 @@ out:
 
 static int rx_g1(struct mtk_supp *s, const uint8_t *f, size_t n, uint16_t info, const uint8_t *replay) {
     if (!s->ptk_set || s->state != MTK_SUPP_DONE) return fail(s, MTK_SUPP_DROP);
-    if (!mic_ok(s->ptk, f, n)) return fail(s, MTK_SUPP_ERR_MIC);
+    if (!mic_ok(s, s->ptk, f, n)) return fail(s, MTK_SUPP_ERR_MIC);
     memcpy(s->rx_replay, replay, 8);
     s->rx_replay_set = 1;
     s->g1++;
@@ -194,17 +290,19 @@ static int rx_g1(struct mtk_supp *s, const uint8_t *f, size_t n, uint16_t info, 
     uint8_t kd[MTK_EAPOL_MAX];
     if (dlen < 24 || dlen % 8 || dlen > sizeof(kd) + 8 || MTK_EAPOL_HDR + dlen > n) return fail(s, MTK_SUPP_ERR_KEYDATA);
     if (mtk_aes128_unwrap(s->ptk + 16, f + MTK_EAPOL_HDR, dlen, kd)) return fail(s, MTK_SUPP_ERR_KEYDATA);
-    const uint8_t *rsn, *gtk;
-    size_t rsnlen, gtklen;
-    int keyid, rc;
-    if (parse_kd(kd, dlen - 8, &rsn, &rsnlen, &gtk, &gtklen, &keyid) || !gtk || !gtk_len_ok(gtklen)) {
+    const uint8_t *rsn, *gtk, *igtk, *igtk_ipn;
+    size_t rsnlen, gtklen, igtklen;
+    int keyid, igtkid, rc;
+    if (parse_kd(kd, dlen - 8, &rsn, &rsnlen, &gtk, &gtklen, &keyid, &igtk, &igtklen, &igtkid, &igtk_ipn) ||
+        !gtk || !gtk_len_ok(gtklen) || (igtk && (igtklen != 16 || (igtkid != 4 && igtkid != 5)))) {
         rc = MTK_SUPP_ERR_KEYDATA;
         goto out;
     }
     if ((rc = install_gtk(s, keyid, gtk, gtklen, f + 65))) goto out;
+    if ((rc = install_igtk(s, igtkid, igtk, igtklen, igtk_ipn))) goto out;
     {
         uint8_t out[MTK_EAPOL_HDR];
-        size_t on = build(s, out, 0x0100 | MTK_KI_SECURE | 2, replay, NULL, NULL, 0);
+        size_t on = build(s, out, (uint16_t)(0x0100 | MTK_KI_SECURE | s->key_desc_ver), replay, NULL, NULL, 0);
         if ((rc = send_signed(s, out, on, s->ptk, 1))) goto out;
         s->g2++;
     }
@@ -222,7 +320,7 @@ int mtk_supp_rx(struct mtk_supp *s, const uint8_t *f, size_t len) {
     if (f[4] != 2) return fail(s, MTK_SUPP_ERR_FORMAT);     // RSN descriptor only
     if ((size_t)MTK_EAPOL_HDR + be16(f + 97) > n) return fail(s, MTK_SUPP_ERR_FORMAT);
     uint16_t info = be16(f + 5);
-    if ((info & MTK_KI_VER_MASK) != 2) return fail(s, MTK_SUPP_ERR_FORMAT);   // HMAC-SHA1 MIC, AES key wrap
+    if ((info & MTK_KI_VER_MASK) != s->key_desc_ver) return fail(s, MTK_SUPP_ERR_FORMAT);
     if (!(info & MTK_KI_ACK) || (info & (MTK_KI_REQUEST | MTK_KI_ERROR))) return fail(s, MTK_SUPP_DROP);
     const uint8_t *replay = f + 9;
     if (s->rx_replay_set && memcmp(replay, s->rx_replay, 8) <= 0) return fail(s, MTK_SUPP_ERR_REPLAY);

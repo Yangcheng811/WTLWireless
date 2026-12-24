@@ -294,9 +294,13 @@ bool WTLWirelessNative::start(IOService *provider) {
     uint32_t wantAwdl = 2;
     PE_parse_boot_argn("mtkawdl", &wantAwdl, sizeof(wantAwdl));
     awdlMode = wantAwdl;
+    uint32_t wantWpa3 = 1;
+    PE_parse_boot_argn("mtkwpa3", &wantWpa3, sizeof(wantWpa3));
+    wpa3Mode = wantWpa3;
     clock_get_uptime(&startUptimeNs);
     absolutetime_to_nanoseconds(startUptimeNs, &startUptimeNs);
     setProperty("MtkAwdlMode", (uint64_t)awdlMode, 32);
+    setProperty("MtkWpa3Mode", (uint64_t)wpa3Mode, 32);
     registerService();
     OSBoolean *withIf = OSDynamicCast(OSBoolean, getProperty("MtkNativeInterface"));
     uint32_t wantIf = withIf && withIf->isTrue();
@@ -574,9 +578,13 @@ IOReturn WTLWirelessNative::getCARD_CAPABILITIES(IO80211SkywalkInterface *, appl
     d[0x0a] = 0x04;
     d[0x0c] = 0x01;
     d[0x0d] = 0x02;
+    if (wpa3Mode != 0) {
+        d[0x0a] |= 0x01;       // capabilities[6] bit 0: MFP capable
+        d[0x0d] |= 0x08;       // capabilities[9] bit 3: WCL SAE capable
+    }
     if (!capsTraced) {
         capsTraced = true;
-        nativeTrace(this, "ioctl:CARD_CAPABILITIES answered");
+        nativeTrace(this, "ioctl:CARD_CAPABILITIES answered (awdl=%u wpa3=%u)", awdlMode, wpa3Mode);
     }
     return kIOReturnSuccess;
 }

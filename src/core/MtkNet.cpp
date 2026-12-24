@@ -122,11 +122,13 @@ void WTLWireless::txQueue(uint32_t flen, uint8_t qIdx, uint8_t ftype, uint8_t st
 }
 
 // Management frame (auth / assoc / deauth / block ack) at 6 Mb/s with TX status, waits until the device fetched it
-bool WTLWireless::txMgmt(const uint8_t *frame, uint32_t len, uint8_t subtype, uint8_t qIdx, uint8_t tid) {
+bool WTLWireless::txMgmt(const uint8_t *frame, uint32_t len, uint8_t subtype, uint8_t qIdx, uint8_t tid, bool protect) {
     if (len > 1900 || len < 24) return false;
     if (!txSlotReady(true)) return false;                              // ring full: do not overwrite the head slot
-    memcpy(txData.bufs.va + txData.head * txData.bufSize + 128, frame, len);
-    txQueue(len, qIdx, 0, subtype, RATE_IDX_OFDM6, false, true, 24, tid);
+    uint8_t *dst = txData.bufs.va + txData.head * txData.bufSize + 128;
+    memcpy(dst, frame, len);
+    if (protect) dst[1] |= 0x40;                                       // 802.11w PMF: Protected bit for HW CCMP
+    txQueue(len, qIdx, 0, subtype, RATE_IDX_OFDM6, false, true, 24, tid, protect);
     for (int t = 0; t < 2000; t++) {
         if ((rawRead(txData.regs + 12) & 0xffff) == txData.head) return true;
         IODelay(100);
@@ -227,16 +229,26 @@ void WTLWireless::rxFrame(const uint8_t *p, uint32_t len) {
             }
             if (flen >= 40 && awdlHandleRxAction(f, flen, rxRssi(p, len, rxd1))) return;
         }
+        bool pmf = pmfActive();
+        bool mgmtProtOk = !pmf || ((f[1] & 0x40) && decrypted && secMode == 4);
         if (sub == 13 && flen >= 28 && f[24] == 3 && !memcmp(f + 4, mac, 6) && !memcmp(f + 16, tgtBssid, 6)) {
-            baQueue(f, flen);                                         // action: block ack (ADDBA / DELBA), handled in tick
-            mgmtUsed = true;
+            if (mgmtProtOk) {
+                baQueue(f, flen);                                     // action: block ack (ADDBA / DELBA), handled in tick
+                mgmtUsed = true;
+            } else {
+                rxUnprotDrop++;
+            }
         }
         if ((sub == 12 || sub == 10) && !memcmp(f + 4, mac, 6) && !memcmp(f + 16, tgtBssid, 6) && flen >= 26) {
-            mgmtUsed = true;
-            lastDeauth = (uint32_t)sub << 16 | le16(f + 24);         // subtype << 16 | reason
-            deauths++;
-            deauthPendingReason = le16(f + 24);
-            linkLost();                                               // flags it; the tick tears the link down
+            if (mgmtProtOk) {
+                mgmtUsed = true;
+                lastDeauth = (uint32_t)sub << 16 | le16(f + 24);     // subtype << 16 | reason
+                deauths++;
+                deauthPendingReason = le16(f + 24);
+                linkLost();                                           // flags it; the tick tears the link down
+            } else {
+                rxUnprotDrop++;                                       // spoofed unprotected unicast deauth/disassoc under PMF
+            }
         }
         if (!mgmtUsed && rxDropOn) mtk_rxdrop_note(&rxDrop, MTK_RXDROP_MGMT_UNUSED, f, flen);
         return;
@@ -315,7 +327,7 @@ void WTLWireless::addbaDecline(const uint8_t *f, uint32_t flen) {
     r[29] = f[27];                              // BA parameter set as requested
     r[30] = f[28];
     put16(r + 31, 0);                           // timeout
-    txMgmt(r, sizeof(r), 13);
+    txMgmt(r, sizeof(r), 13, 0x10, 0, pmfActive());
     addbaDeclined++;
 }
 
@@ -772,7 +784,7 @@ void WTLWireless::publishW6() {
     setNum("MtkW6Rejoins", rejoins);
     setNum("MtkW6Keepalives", keepalives);
     setNum("MtkW6Link", (linkUp ? 1 : 0) | (ifEnabled ? 2 : 0) | (linkReported ? 4 : 0) | (portOpen ? 8 : 0));
-    char s[200];
+    char s[240];
     size_t k = 0;
     s[0] = 0;
     for (int t = 0; t < 32 && k + 12 < sizeof(s); t++)
@@ -790,10 +802,10 @@ void WTLWireless::publishW6() {
     snprintf(s, sizeof(s), "state %u joins %u fails %u last %u rejoins %u authtx %u assoctx %u tries %u", joinState, joins,
              joinFailures, lastResult, rejoins, authTx, assocTx, joinTries);
     setProperty("MtkW1Join", s);
-    snprintf(s, sizeof(s), "m1 %u m2 %u m3 %u m4 %u g1 %u g2 %u badmic %u replays %u reinst %u pnreplay %u nopn %u icv %u mismatch %u unprot %u portdrop %u trans %u eapol rx %u tx %u qdrop %u installs %u/%u",
+    snprintf(s, sizeof(s), "m1 %u m2 %u m3 %u m4 %u g1 %u g2 %u badmic %u replays %u reinst %u pnreplay %u nopn %u icv %u mismatch %u unprot %u portdrop %u trans %u eapol rx %u tx %u qdrop %u installs %u/%u igtk %u pmf %u",
              supp.m1, supp.m2, supp.m3, supp.m4, supp.g1, supp.g2, supp.bad_mic, supp.replays, supp.reinstall_skipped, rxPnReplays, rxNoPn,
              rxIcvErr, rxCipherMismatch, rxUnprotDrop, rxPortDrop, rxTransDrop, rxEapol, txEapolCount, eapolQDropped, secInstalls,
-             secInstallFails);
+             secInstallFails, supp.igtk_installs, pmfActive() ? 1u : 0u);
     setProperty("MtkW2Sec", s);
     snprintf(s, sizeof(s), "want %u pmk %u autoopen %u (%u ssids) fails %u runs %u switch %u disc %u rejoinpend %u", wantActive, wantHasPmk,
              autoOpen, nAutoOpenSsids, cmFails, cmRuns, switchPending, disconnectPending, rejoinPending);
@@ -915,7 +927,7 @@ const mtk_core_ops_v6 WTLWireless::kOpsV6 = {
       &WTLWireless::opSetMac},
      &WTLWireless::opGetRateInfo, &WTLWireless::opSetCountry},
     &WTLWireless::opGetChipInfo, &WTLWireless::opGetChannels2, &WTLWireless::opGetLinkChan,
-    &WTLWireless::opScanSsid,
+    &WTLWireless::opScanSsid, &WTLWireless::opJoinEx,
 };
 
 IOReturn WTLWireless::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2,
@@ -1263,6 +1275,7 @@ int WTLWireless::opResults(void *core, mtk_scan_result *out, uint32_t max, uint3
     return 0;
 }
 int WTLWireless::opJoin(void *core, const mtk_join_params *p) { return static_cast<WTLWireless *>(core)->coreJoin(p); }
+int WTLWireless::opJoinEx(void *core, const mtk_join_params_ex *p) { return static_cast<WTLWireless *>(core)->coreJoinEx(p); }
 int WTLWireless::opDisconnect(void *core) { return static_cast<WTLWireless *>(core)->coreDisconnect(); }
 int WTLWireless::opStatus(void *core, mtk_status *out) {
     if (!out) return -1;

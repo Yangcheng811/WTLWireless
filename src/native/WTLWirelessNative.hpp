@@ -58,6 +58,7 @@ public:
     IO80211VirtualInterface *createVirtualInterface(ether_addr *address, uint32_t role) override;
     IOReturn createAwdlInterface(apple80211_virt_if_create_data *data);
     bool awdlEnabled() const { return awdlMode != 0; }
+    bool wpa3Enabled() const { return wpa3Mode != 0; }
 
     // for the interface
     const mtk_core_ops_v3 *coreOps() const { return ops; }
@@ -98,6 +99,7 @@ private:
     WTLWirelessNativeIf *iface = nullptr;
     IO80211VirtualInterface *awdlIface = nullptr;
     uint32_t awdlMode = 2;
+    uint32_t wpa3Mode = 0;
     uint32_t awdlCreateCalls = 0;
     uint64_t startUptimeNs = 0;
     uint8_t mac[6] = {};

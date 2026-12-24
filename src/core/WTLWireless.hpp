@@ -31,6 +31,7 @@
 #include "MtkRxDrop.h"
 #include "MtkCoreApi.h"
 #include "MtkSupp.h"
+#include "MtkSae.h"
 #include "MtkSuper.h"
 
 // One WFDMA ring (mt76_queue): descriptors plus one fixed buffer per slot
@@ -65,6 +66,7 @@ struct MtkBss {
     int8_t rssi;                               // dBm from the P-RXV RCPI, -127 unknown
     uint8_t sec, akm, pairwise, group, flags;  // MtkUserApi.h MTK_SEC_* / MTK_AKM_* / MTK_CIPHER_* / MTK_BSS_*
     uint8_t probe;                             // the last frame heard was a probe response (else a beacon)
+    uint8_t rsnxe;                             // first byte of Tag 244 RSNXE (0x20 = SAE H2E)
     uint16_t cap, bcnInt, rsnCaps;
     uint32_t lastSeen;                         // ticks
     uint32_t seenGen;                          // bssGen of the scan that last heard it
@@ -151,7 +153,7 @@ private:
     static int8_t rxRssi(const uint8_t *p, uint32_t len, uint32_t rxd1);
     static uint32_t rxFrameOffset(uint32_t rxd1, uint32_t rxd2);
     int bssScore(const MtkBss &b) const;
-    bool bssJoinable(const MtkBss &b, bool withKey) const;
+    bool bssJoinable(const MtkBss &b, bool withKey, bool withPass = false) const;
     void publishScan();
     void noteEvent(const uint8_t *p, uint32_t len);
     void macInitBand(int band);
@@ -159,13 +161,14 @@ private:
 
     // MtkJoin.cpp: W5, and the W1 join machine + connection manager
     void noteMgmt(const uint8_t *p, uint32_t len);
-    bool txMgmt(const uint8_t *frame, uint32_t len, uint8_t subtype, uint8_t qIdx = 0x10, uint8_t tid = 0);
+    bool txMgmt(const uint8_t *frame, uint32_t len, uint8_t subtype, uint8_t qIdx = 0x10, uint8_t tid = 0, bool protect = false);
     void parseAp();
     int bssInfo(bool enable);
     int edca();
     int staRec(uint8_t state, bool newly, uint16_t aid);
     int staBa(uint8_t tid, uint16_t ssn, uint16_t win, bool tx, bool enable);
     int staKey(bool pairwise, uint8_t keyId, const uint8_t *key, uint8_t keyLen, bool add);
+    int staBipKey(uint8_t gtkKeyId, const uint8_t gtk[16], const uint8_t igtk[16], bool add);
     int staRemove();
     void mgmtHeader(uint8_t *f, uint8_t fc0);
     void sendAuth();
@@ -183,6 +186,7 @@ private:
     int coreScan();
     int coreScanSsid(const uint8_t *ssid, uint8_t ssidLen, uint8_t channel);
     int coreJoin(const mtk_join_params *p);
+    int coreJoinEx(const mtk_join_params_ex *p);
     int coreDisconnect();
     int coreSetMac(const uint8_t m[6]);
     void coreStatus(mtk_status *out);
@@ -198,7 +202,9 @@ private:
     static int secSendEapol(void *ctx, const uint8_t *f, size_t n, int protect);
     static int secInstallPtk(void *ctx, const uint8_t tk[16]);
     static int secInstallGtk(void *ctx, int keyid, const uint8_t *gtk, size_t gtklen, const uint8_t rsc[8]);
+    static int secInstallIgtk(void *ctx, int keyid, const uint8_t *igtk, size_t igtklen, const uint8_t ipn[6]);
     static void secRandom(void *ctx, uint8_t *buf, size_t n);
+    bool pmfActive() const { return (tgtSae || tgtPsk256 || tgtUsePmf26) && ptkInstalled; }
 
     // MtkPower.cpp: CLC + per-rate TX power limits
     int readEeprom(uint32_t offset, uint8_t *val);
@@ -251,6 +257,7 @@ private:
     static int opScanSsid(void *core, const uint8_t *ssid, uint8_t ssidLen, uint8_t channel);
     static int opResults(void *core, mtk_scan_result *out, uint32_t max, uint32_t *count);
     static int opJoin(void *core, const mtk_join_params *p);
+    static int opJoinEx(void *core, const mtk_join_params_ex *p);
     static int opDisconnect(void *core);
     static int opStatus(void *core, mtk_status *out);
     static int opSetCallbacks(void *core, const mtk_fe_callbacks *cb);
@@ -386,7 +393,11 @@ private:
     uint8_t tgtSsidLen = 0;
     bool tgtFound = false;
     uint8_t tgtBssid[6] = {}, tgtCh = 0;
-    bool tgtRsn = false;                       // WPA2-PSK target (else open)
+    bool tgtRsn = false;                       // WPA2/WPA3 RSN target (else open)
+    bool tgtSae = false;                       // WPA3-SAE active for this join
+    bool tgtH2e = false;                       // SAE Hash-to-Element (RSNXE bit 5, status 126)
+    bool tgtPsk256 = false;                    // WPA2-PSK-SHA256 active for this join
+    bool tgtUsePmf26 = false;                  // transition AP fallback: 28B PMF-capable PSK RSN IE
     uint8_t tgtGroup = 4;                      // its group cipher suite type
     uint8_t tgtRsnIe[258];                     // its RSN element (beacon), for the message 3 check
     uint16_t tgtRsnIeLen = 0;
@@ -412,8 +423,9 @@ private:
     uint32_t joinDeadline = 0, joinPhaseEnd = 0;
     uint32_t joins = 0, joinFailures = 0, lastResult = MTK_JOIN_OK, authTx = 0, assocTx = 0;
     // connection manager: the wanted network (ops v2 / user client) or an allow-listed open one
-    bool wantActive = false, wantHasPmk = false, autoOpen = false;
+    bool wantActive = false, wantHasPmk = false, wantHasPass = false, autoOpen = false;
     uint8_t wantSsid[32] = {}, wantSsidLen = 0, wantBssid[6] = {}, wantPmk[32] = {};
+    uint8_t wantPass[64] = {}, wantPassLen = 0, wantAkmHint = 0;
     char autoOpenSsids[4][33] = {};            // MtkAutoOpenSsids: exact SSIDs the fallback may join
     uint8_t nAutoOpenSsids = 0;
     struct AutoNet { uint8_t ssid[32]; uint8_t ssidLen; uint8_t pmk[32]; };
@@ -431,14 +443,21 @@ private:
     void (*feScanDone)(void *ctx, int status, uint32_t count) = nullptr;
     void (*feJoinResult)(void *ctx, int result, const uint8_t bssid[6]) = nullptr;
 
-    // W2 WPA2-PSK
+    // W2 WPA2-PSK / WPA3-SAE
     mtk_supp supp = {};
+    mtk_sae sae = {};
+    uint8_t saePmk[32] = {};
+    uint8_t saeTxBody[MTK_SAE_MAX_BODY] = {};
+    uint16_t saeTxLen = 0;
+    int saeLastRc = 0;
     bool suppActive = false, ptkInstalled = false;
     uint8_t secCipher = 0;                     // BSS_INFO_SEC cipher: 0 open, 4 CCMP
     uint8_t gtkId = 0;
     // keys the supplicant handed over; installed from the tick once the last EAPOL frame has left (secInstallService)
-    bool pendingTkSet = false, pendingGtkSet = false;
+    bool pendingTkSet = false, pendingGtkSet = false, pendingIgtkSet = false, igtkInstalled = false;
     uint8_t pendingTk[16] = {}, pendingGtk[32] = {}, pendingGtkLen = 0, pendingGtkId = 0, pendingGtkRsc[8] = {};
+    uint8_t installedGtk[16] = {}, installedGtkLen = 0;
+    uint8_t pendingIgtk[16] = {}, pendingIgtkId = 0, installedIgtk[16] = {}, installedIgtkId = 0;
     int32_t eapolSlot = -1;                    // TX slot of the last EAPOL frame we sent, -1 = freed
     uint32_t eapolSentAt = 0, secInstalls = 0, secInstallFails = 0;
     // CCMP replay counters (mt76_check_ccmp_pn): 0-7 pairwise by TID, 8-15 group by TID; reset on key install

@@ -282,12 +282,71 @@ IOReturn WTLWirelessNativeIf::gatedSetMac(OSObject *owner, void *mac, void *rc, 
 namespace {
 const uint32_t kEventScanResult = 0xc9, kEventScanDone = 0xed;
 const uint32_t kBeaconHeader = mtkabi::kBeaconHeader;   // 0x44 on Tahoe, 0x40 on Sequoia (<= WTLWirelessNativeIf::kBeaconHeader)
-void buildBeacon(uint8_t *m, const mtk_bss_info &b) {
-    const uint32_t ieLen = b.ie_len > MTK_BSS_IE_MAX ? MTK_BSS_IE_MAX : b.ie_len;
+// When WPA3-SAE is not advertised to WCL, rewrite WPA2/WPA3 transition RSN IEs (PSK + SAE with MFPC=1, MFPR=0)
+// to single AKM PSK and strip RSNXE (tag 244), so airportd does not reject the BSS with INVALID_AKMS.
+uint32_t stripTransitionSaeIes(uint8_t *ies, uint32_t length) {
+    for (uint32_t off = 0; off < length; ) {
+        if (off + 2 > length || off + 2u + ies[off + 1] > length) return length;
+        off += 2u + ies[off + 1];
+    }
+    bool converted = false;
+    for (uint32_t off = 0; off < length; ) {
+        uint8_t *ie = ies + off;
+        uint32_t sz = 2u + ie[1];
+        if (ie[0] != 48 || sz < 10 || load<uint16_t>(ie, 2) != 1) { off += sz; continue; }
+        uint32_t pwCount = load<uint16_t>(ie, 8);
+        if (!pwCount || pwCount > (sz - 10) / 4) { off += sz; continue; }
+        uint32_t akmCountOff = 10 + 4 * pwCount;
+        if (sz - akmCountOff < 2) { off += sz; continue; }
+        uint32_t akmCount = load<uint16_t>(ie, akmCountOff);
+        uint32_t suitesOff = akmCountOff + 2;
+        if (akmCount < 2 || akmCount > (sz - suitesOff) / 4) { off += sz; continue; }
+        uint32_t tailOff = suitesOff + 4 * akmCount;
+        if (sz - tailOff < 2 || (load<uint16_t>(ie, tailOff) & 0xc0) != 0x80) { off += sz; continue; }
+        bool hasPsk = false, hasSae = false, hasOther = false;
+        for (uint32_t i = 0; i < akmCount; i++) {
+            const uint8_t *s = ie + suitesOff + 4 * i;
+            if (s[0] != 0x00 || s[1] != 0x0f || s[2] != 0xac) hasOther = true;
+            else if (s[3] == 2) hasPsk = true;
+            else if (s[3] == 6) continue;               // PSK-SHA256 dropped with SAE when plain PSK exists
+            else if (s[3] == 8 || s[3] == 24) hasSae = true;
+            else hasOther = true;
+        }
+        if (!hasPsk || !hasSae || hasOther) { off += sz; continue; }
+        static const uint8_t pskSuite[4] = {0x00, 0x0f, 0xac, 0x02};
+        memcpy(ie + suitesOff, pskSuite, 4);
+        ie[akmCountOff] = 1;
+        ie[akmCountOff + 1] = 0;
+        uint32_t removed = 4u * (akmCount - 1u);
+        memmove(ie + suitesOff + 4, ie + tailOff, length - off - tailOff);
+        ie[1] = (uint8_t)(ie[1] - removed);
+        length -= removed;
+        off += sz - removed;
+        converted = true;
+    }
+    if (converted) {
+        for (uint32_t off = 0; off + 2 <= length; ) {
+            uint32_t sz = 2u + ies[off + 1];
+            if (sz > length - off) break;
+            if (ies[off] == 244) {
+                memmove(ies + off, ies + off + sz, length - off - sz);
+                length -= sz;
+            } else {
+                off += sz;
+            }
+        }
+    }
+    return length;
+}
+
+void buildBeacon(uint8_t *m, const mtk_bss_info &b, bool stripTransitionSae) {
+    uint32_t ieLen = b.ie_len > MTK_BSS_IE_MAX ? MTK_BSS_IE_MAX : b.ie_len;
     const uint8_t ssidLen = b.ssid_len > 32 ? 32 : b.ssid_len;
     bzero(m, kBeaconHeader);
+    memcpy(m + kBeaconHeader, b.ie, ieLen);
+    if (stripTransitionSae) ieLen = stripTransitionSaeIes(m + kBeaconHeader, ieLen);
     store<uint32_t>(m, 0, ieLen);
-    store<uint16_t>(m, 4, mtkChanspec(b.channel, b.ie, ieLen));
+    store<uint16_t>(m, 4, mtkChanspec(b.channel, m + kBeaconHeader, ieLen));
     memcpy(m + 6, b.ssid, ssidLen);
     m[0x26] = ssidLen;
     m[0x27] = b.channel;
@@ -296,7 +355,6 @@ void buildBeacon(uint8_t *m, const mtk_bss_info &b) {
     store<uint16_t>(m, 0x38, b.beacon_interval);
     store<uint16_t>(m, 0x3a, b.capability);
     store<uint32_t>(m, mtkabi::kBeaconFlags, 2u | (b.probe_resp ? 0u : 0x80u) | (b.rssi ? 0x4000u : 0u));
-    memcpy(m + kBeaconHeader, b.ie, ieLen);
 }
 } // namespace
 
@@ -424,7 +482,7 @@ void WTLWirelessNativeIf::deliverScanResults() {
         const mtk_bss_info &b = bssSnap[i];
         if (!b.channel || b.age_ms > 60000) continue;                                        // not heard in the last minute
         if (wantLen && (b.ssid_len != wantLen || memcmp(b.ssid, want, wantLen))) continue;
-        buildBeacon(beaconMsg, b);
+        buildBeacon(beaconMsg, b, !(ctl && ctl->wpa3Enabled()));
         postEvent(kEventScanResult, beaconMsg, kBeaconHeader + load<uint32_t>(beaconMsg, 0));
         posted++;
     }
@@ -466,6 +524,14 @@ const uint32_t kEventLqmUpdate = 0x27, kLqmSize = 0x1dc;
 IOReturn WTLWirelessNativeIf::gatedJoin(OSObject *owner, void *params, void *rc, void *, void *) {
     WTLWirelessNativeIf *self = OSDynamicCast(WTLWirelessNativeIf, owner);
     *(int *)rc = (self && self->ops && self->core) ? self->ops->v2.join(self->core, (const mtk_join_params *)params) : -2;
+    return kIOReturnSuccess;
+}
+
+IOReturn WTLWirelessNativeIf::gatedJoinEx(OSObject *owner, void *params, void *rc, void *, void *) {
+    WTLWirelessNativeIf *self = OSDynamicCast(WTLWirelessNativeIf, owner);
+    *(int *)rc = (self && self->ops6 && self->ops6->join_ex && self->core)
+                     ? self->ops6->join_ex(self->core, (const mtk_join_params_ex *)params)
+                     : -2;
     return kIOReturnSuccess;
 }
 
@@ -512,17 +578,53 @@ IOReturn WTLWirelessNativeIf::setWCL_ASSOCIATE(apple80211AssocCandidates *d) {
     if (!d) return kIOReturnBadArgument;
     if (!bound || !ops || !core || !coreLoop) return kIOReturnNotReady;
     const uint8_t *b = (const uint8_t *)d;
+    uint32_t lowerAuth = load<uint32_t>(b, 0x10), upperAuth = load<uint32_t>(b, 0x14), auth18 = load<uint32_t>(b, 0x18);
     uint32_t ssidLen = load<uint32_t>(b, 0x1c), keyLen = load<uint32_t>(b, 0x44), cipher = load<uint32_t>(b, 0x48);
-    if (assocTraced++ < 8) nativeTrace(ctl, "assoc:request ssidLen=%u cipher=%u keyLen=%u", ssidLen, cipher, keyLen);
+    uint16_t keyIdx = load<uint16_t>(b, 0x4e), rsnLen = load<uint16_t>(b, 0xd4);
+    uint32_t nCandLog = load<uint32_t>(b, 0x214);
+    uint16_t candChSpec = nCandLog >= 1 ? load<uint16_t>(b, 0x228) : 0;
+    {
+        static const char hex[] = "0123456789abcdef";
+        char rsnHex[80];
+        size_t pos = 0;
+        uint16_t show = rsnLen > 32 ? 32 : rsnLen;
+        for (uint16_t i = 0; i < show && pos + 2 < sizeof(rsnHex); i++) {
+            uint8_t v = b[0xd6 + i];
+            rsnHex[pos++] = hex[v >> 4];
+            rsnHex[pos++] = hex[v & 0xf];
+        }
+        rsnHex[pos] = 0;
+        char prop[220];
+        snprintf(prop, sizeof(prop),
+                 "la=0x%x ua=0x%x a18=0x%x ssid=%u cipher=%u klen=%u kidx=%u cand=%u chsp=0x%04x rsn(%u)=%s",
+                 lowerAuth, upperAuth, auth18, ssidLen, cipher, keyLen, keyIdx, nCandLog, candChSpec, rsnLen,
+                 show ? rsnHex : "none");
+        setProperty("MtkNativeLastAssoc", prop);
+        if (assocTraced++ < 32) nativeTrace(ctl, "assoc:req %s", prop);
+    }
     if (ssidLen == 0 || ssidLen > 32) return kIOReturnBadArgument;
-    mtk_join_params p;
+    mtk_join_params_ex p;
     bzero(&p, sizeof(p));
-    p.version = MTK_USER_API_VERSION;
+    p.size = sizeof(p);
     p.ssid_len = (uint8_t)ssidLen;
     memcpy(p.ssid, b + 0x20, ssidLen);
-    if (keyLen == 0) p.key_type = MTK_KEY_NONE;                                   // open network
-    else if (cipher >= 6 && cipher <= 9 && keyLen == 32) { p.key_type = MTK_KEY_PMK; memcpy(p.pmk, b + 0x50, 32); }
-    else return kIOReturnUnsupported;                                             // WEP, SAE, enterprise: not offered
+    if (keyLen == 0) {
+        p.key_type = MTK_KEY_NONE;                                                // open network
+    } else if (cipher == 10 && keyLen >= 1 && keyLen <= 63) {                     // APPLE80211_CIPHER_PWD (raw passphrase)
+        p.key_type = MTK_KEY_PASSPHRASE;
+        p.pass_len = (uint8_t)keyLen;
+        memcpy(p.pass, b + 0x50, keyLen);
+        if (upperAuth & (1u << 12))      p.akm_hint = MTK_AKM_SAE;                // APPLE80211_AUTHTYPE_WPA3_SAE
+        else if (upperAuth & (1u << 10)) p.akm_hint = MTK_AKM_PSK256;             // APPLE80211_AUTHTYPE_SHA256_PSK
+        else if (upperAuth & ((1u << 3) | (1u << 1))) p.akm_hint = MTK_AKM_PSK;   // WPA2_PSK / WPA_PSK
+    } else if (cipher >= 6 && cipher <= 9 && keyLen == 32) {                      // 32-byte PMK
+        p.key_type = MTK_KEY_PMK;
+        memcpy(p.pmk, b + 0x50, 32);
+        p.akm_hint = (upperAuth & (1u << 10)) ? MTK_AKM_PSK256 : MTK_AKM_PSK;
+    } else {
+        bzero(&p, sizeof(p));
+        return kIOReturnUnsupported;                                              // WEP, enterprise: not offered
+    }
     // The candidate list (WCLJoinRequest::fillAssocCandidatesList / addAssocCandidates on 25G241): u32 count at +0x214,
     // entries of 18 bytes from +0x21c, the BSSID first (N-146 traced the associated AP's address there),
     // then the channel and a u16. The Family picks the BSS; a join that ignores it lands on the core's own favourite and
@@ -537,7 +639,23 @@ IOReturn WTLWirelessNativeIf::setWCL_ASSOCIATE(apple80211AssocCandidates *d) {
                                      nCand, p.bssid[0], p.bssid[1], p.bssid[2], p.bssid[3], p.bssid[4], p.bssid[5],
                                      b[0x222], b[0x223], b[0x224], b[0x225], b[0x226], b[0x227], b[0x228], b[0x229], b[0x22a], b[0x22b], b[0x22c], b[0x22d]);
     int rc = -2;
-    if (coreLoop->runAction(gatedJoin, this, &p, &rc) != kIOReturnSuccess) rc = -2;
+    if (ops6 && ops6->join_ex) {
+        if (coreLoop->runAction(gatedJoinEx, this, &p, &rc) != kIOReturnSuccess) rc = -2;
+    } else if (p.key_type != MTK_KEY_PASSPHRASE) {
+        mtk_join_params p1;
+        bzero(&p1, sizeof(p1));
+        p1.version = MTK_USER_API_VERSION;
+        p1.ssid_len = p.ssid_len;
+        p1.key_type = p.key_type;
+        memcpy(p1.bssid, p.bssid, 6);
+        memcpy(p1.ssid, p.ssid, 32);
+        memcpy(p1.pmk, p.pmk, 32);
+        if (coreLoop->runAction(gatedJoin, this, &p1, &rc) != kIOReturnSuccess) rc = -2;
+        bzero(&p1, sizeof(p1));
+    } else {
+        bzero(&p, sizeof(p));
+        return kIOReturnUnsupported;
+    }
     bzero(&p, sizeof(p));
     if (rc != 0) { nativeTrace(ctl, "assoc:core join=%d", rc); return rc == -1 ? kIOReturnBadArgument : kIOReturnNotReady; }
     IOLockLock(lock);
@@ -611,7 +729,7 @@ IOReturn WTLWirelessNativeIf::getWCL_BSS_INFO(apple80211_beacon_msg *d) {
     if (!d) return kIOReturnBadArgument;
     uint8_t bssid[6];
     if (!currentBss(bssid) || !beaconMsg) return kIOReturnError;
-    buildBeacon(beaconMsg, *curBss);
+    buildBeacon(beaconMsg, *curBss, !(ctl && ctl->wpa3Enabled()));
     memcpy(d, beaconMsg, kBeaconHeader + load<uint32_t>(beaconMsg, 0));
     if (bssInfoTraced++ < 4) nativeTrace(ctl, "wcl:bss info answered ch=%u ssidLen=%u ie=%u", curBss->channel, curBss->ssid_len, curBss->ie_len);
     return kIOReturnSuccess;
@@ -667,6 +785,8 @@ IOReturn WTLWirelessNativeIf::getWCL_EXTENDED_BSS_INFO(apple80211_extended_bss_i
             } else if (id == 0x30 && !rsnLen && l + 2u <= 0x101) {                   // RSN
                 memcpy(b + mtkabi::kExtBssRsn, ie + p, l + 2u);
                 rsnLen = l + 2u;
+                if (!(ctl && ctl->wpa3Enabled()))
+                    rsnLen = stripTransitionSaeIes(b + mtkabi::kExtBssRsn, rsnLen);
             } else if (id == 0xdd && !wpa && l >= 4 && v[0] == 0x00 && v[1] == 0x50 && v[2] == 0xf2 && v[3] == 0x01 && l + 2u <= 0x101) {
                 wpa = ie + p;                                                        // WPA vendor element
                 wpaLen = l + 2u;

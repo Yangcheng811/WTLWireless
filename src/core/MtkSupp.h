@@ -56,6 +56,9 @@ struct mtk_supp_ops {
     int (*install_gtk)(void *ctx, int keyid, const uint8_t *gtk, size_t gtklen, const uint8_t rsc[8]);
     // fill buf with n random bytes (SNonce)
     void (*random)(void *ctx, uint8_t *buf, size_t n);
+    // optional: install the integrity group key (BIP-CMAC-128, 16 bytes, key id 4 or 5);
+    // ipn = 6-byte little-endian IGTK packet number. NULL = skip hardware install. 0 on success.
+    int (*install_igtk)(void *ctx, int keyid, const uint8_t *igtk, size_t igtklen, const uint8_t ipn[6]);
 };
 
 enum mtk_supp_state { MTK_SUPP_IDLE = 0, MTK_SUPP_WAIT_M1, MTK_SUPP_WAIT_M3, MTK_SUPP_DONE };
@@ -97,16 +100,25 @@ struct mtk_supp {
     uint8_t gtk_inst[32];
     size_t gtk_len;
     int gtk_installed, gtk_id;
+    uint8_t igtk_inst[16];
+    size_t igtk_len;
+    int igtk_installed, igtk_id;
     uint8_t eapol_ver;           // EAPOL protocol version to answer with (the AP's, at most 2)
+    uint8_t akm;                 // MTK_AKM_PSK, MTK_AKM_PSK256, or MTK_AKM_SAE
+    uint8_t key_desc_ver;        // expected/reply Key Descriptor Version (2=PSK, 3=PSK256, 0=SAE)
     // counters
-    uint32_t m1, m2, m3, m4, g1, g2, bad_mic, replays, dropped, reinstall_skipped, ptk_installs, gtk_installs;
+    uint32_t m1, m2, m3, m4, g1, g2, bad_mic, replays, dropped, reinstall_skipped, ptk_installs, gtk_installs,
+             igtk_installs;
     int last_error;
 };
 
-// own_ie / ap_ie are complete elements (tag 48, length, body)
+// own_ie / ap_ie are complete elements (tag 48, length, body); for SAE H2E own_ie may be RSNE || RSNXE.
 void mtk_supp_init(struct mtk_supp *s, const struct mtk_supp_ops *ops, const uint8_t pmk[32], const uint8_t aa[6],
                    const uint8_t spa[6], const uint8_t *own_ie, size_t own_ie_len, const uint8_t *ap_ie,
                    size_t ap_ie_len);
+void mtk_supp_init_ex(struct mtk_supp *s, const struct mtk_supp_ops *ops, const uint8_t pmk[32], const uint8_t aa[6],
+                      const uint8_t spa[6], const uint8_t *own_ie, size_t own_ie_len, const uint8_t *ap_ie,
+                      size_t ap_ie_len, uint8_t akm);
 // One received EAPOL frame (version byte first, len = bytes after the LLC/SNAP header)
 int mtk_supp_rx(struct mtk_supp *s, const uint8_t *eapol, size_t len);
 // Forget every key and nonce
@@ -115,6 +127,16 @@ void mtk_supp_clear(struct mtk_supp *s);
 // Build our RSN element for a WPA2-PSK CCMP association: version 1, group cipher `group` (00-0F-AC:group),
 // pairwise CCMP, AKM PSK, RSN capabilities 0. Returns its length (22).
 size_t mtk_rsn_ie_psk(uint8_t *out, uint8_t group);
+// Same WPA2-PSK CCMP RSN element with PMF capable (MFPC=1, PMKID count=0, BIP-CMAC-128 group management cipher).
+// Returns its length (28).
+size_t mtk_rsn_ie_psk_pmf(uint8_t *out, uint8_t group);
+// WPA2-PSK-SHA256 CCMP RSN element (AKM 00-0F-AC:6, MFPC=1 | MFPR=1, PMKID count=0, BIP-CMAC-128). Returns 28.
+size_t mtk_rsn_ie_psk256(uint8_t *out, uint8_t group);
+// WPA3-SAE CCMP RSN element with PMF required (AKM 00-0F-AC:8, MFPC=1 | MFPR=1, PMKID count=0, BIP-CMAC-128).
+// Returns its length (28).
+size_t mtk_rsn_ie_sae(uint8_t *out, uint8_t group);
+// RSNXE (Tag 244) advertising SAE H2E support (0xf4, 0x01, 0x20). Returns its length (3).
+size_t mtk_rsnxe_h2e(uint8_t *out);
 
 // What an AP's RSN element (tag 48) or WPA vendor element (dd 00 50 f2 01) offers, as MtkUserApi.h bitmaps
 struct mtk_rsn_info {

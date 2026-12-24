@@ -5,6 +5,8 @@
 // simulated authenticator, including the KRACK and replay cases. Run with tests/run.sh.
 
 #include "../src/core/MtkCrypto.h"
+#include "../src/core/MtkP256.h"
+#include "../src/core/MtkSae.h"
 #include "../src/core/MtkSupp.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -151,6 +153,80 @@ static void test_crypto(void) {
         expect("RFC 3394 unwrap rejects a modified block", mtk_aes128_unwrap(kek, w, 24, u) == -2);
         expect("RFC 3394 unwrap rejects a bad length", mtk_aes128_unwrap(kek, w, 20, u) == -1);
     }
+
+    // SHA-256 (FIPS 180-4)
+    {
+        uint8_t d[32];
+        mtk_sha256("abc", 3, d);
+        expect_hex("SHA-256 FIPS 180-4 'abc'", d, 32,
+                   "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        const char *m256 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        mtk_sha256(m256, strlen(m256), d);
+        expect_hex("SHA-256 FIPS 180-4 two-block", d, 32,
+                   "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    }
+
+    // HMAC-SHA256 (RFC 4231 cases 1, 2, 6)
+    {
+        uint8_t d[32], key131[131];
+        memset(k, 0x0b, 20);
+        mtk_hmac_sha256(k, 20, (const uint8_t *)"Hi There", 8, NULL, 0, d);
+        expect_hex("HMAC-SHA256 RFC 4231 case 1", d, 32,
+                   "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+        mtk_hmac_sha256((const uint8_t *)"Jefe", 4, (const uint8_t *)"what do ya ", 11,
+                        (const uint8_t *)"want for nothing?", 17, d);
+        expect_hex("HMAC-SHA256 RFC 4231 case 2", d, 32,
+                   "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+        memset(key131, 0xaa, sizeof(key131));
+        mtk_hmac_sha256(key131, sizeof(key131),
+                        (const uint8_t *)"Test Using Larger Than Block-Size Key - Hash Key First", 54, NULL, 0, d);
+        expect_hex("HMAC-SHA256 RFC 4231 case 6 (131B key)", d, 32,
+                   "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
+    }
+
+    // HKDF-SHA256 (RFC 5869 test case 1)
+    {
+        uint8_t ikm[22], salt[13], info[10], prk[32], okm[42];
+        memset(ikm, 0x0b, sizeof(ikm));
+        for (int i = 0; i < 13; i++) salt[i] = (uint8_t)i;
+        for (int i = 0; i < 10; i++) info[i] = (uint8_t)(0xf0 + i);
+        mtk_hkdf_sha256_extract(salt, sizeof(salt), ikm, sizeof(ikm), prk);
+        expect_hex("HKDF-SHA256 RFC 5869 case 1 PRK", prk, 32,
+                   "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5");
+        expect("HKDF-SHA256 RFC 5869 expand rc", mtk_hkdf_sha256_expand(prk, info, sizeof(info), okm, sizeof(okm)) == 0);
+        expect_hex("HKDF-SHA256 RFC 5869 case 1 OKM", okm, 42,
+                   "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865");
+    }
+
+    // AES-128-CMAC (RFC 4493 Section 4: 0B, 16B, 40B, 64B)
+    {
+        uint8_t key[16], msg[64], mac[16];
+        unhex("2b7e151628aed2a6abf7158809cf4f3c", key, 16);
+        unhex("6bc1bee22e409f96e93d7e117393172a"
+              "ae2d8a571e03ac9c9eb76fac45af8e51"
+              "30c81c46a35ce411e5fbc1191a0a52ef"
+              "f69f2445df4f9b17ad2b417be66c3710", msg, 64);
+        mtk_aes_cmac128(key, msg, 0, mac);
+        expect_hex("AES-128-CMAC RFC 4493 0B", mac, 16, "bb1d6929e95937287fa37d129b756746");
+        mtk_aes_cmac128(key, msg, 16, mac);
+        expect_hex("AES-128-CMAC RFC 4493 16B", mac, 16, "070a16b46b4d4144f79bdd9dd04a287c");
+        mtk_aes_cmac128(key, msg, 40, mac);
+        expect_hex("AES-128-CMAC RFC 4493 40B", mac, 16, "dfa66747de9ae63030ca32611497c827");
+        mtk_aes_cmac128(key, msg, 64, mac);
+        expect_hex("AES-128-CMAC RFC 4493 64B", mac, 16, "51f0bebf7e3b9d92fc49741779363cfe");
+    }
+
+    // KDF-SHA256 PTK (checked against Python oracle)
+    {
+        uint8_t pmk[32], aa[6], spa[6], an[32], sn[32], ptk[48], ptk2[48];
+        for (int i = 0; i < 32; i++) { pmk[i] = (uint8_t)i; an[i] = (uint8_t)(i * 7); sn[i] = (uint8_t)(i * 13 + 5); }
+        unhex("020000000001", aa, 6);
+        unhex("020000000002", spa, 6);
+        mtk_wpa_ptk_sha256(pmk, aa, spa, an, sn, ptk);
+        hexline("ptk_sha256", ptk, 48);
+        mtk_wpa_ptk_sha256(pmk, spa, aa, sn, an, ptk2);
+        expect("PTK-SHA256 symmetric in AA/SPA and nonces", !memcmp(ptk, ptk2, 48));
+    }
 }
 
 // ---------------------------------------------------------------- simulated authenticator
@@ -167,6 +243,8 @@ struct sim {
     uint8_t gtk[32], rsc[8];
     size_t gtk_len;
     int gtk_id, gtk_installs;
+    uint8_t igtk[16], ipn[6];
+    int igtk_id, igtk_installs;
     int fail_install;
 };
 
@@ -192,6 +270,15 @@ static int cb_gtk(void *c, int id, const uint8_t *g, size_t glen, const uint8_t 
     memcpy(s->rsc, rsc, 8);
     s->gtk_id = id;
     s->gtk_installs++;
+    return 0;
+}
+static int cb_igtk(void *c, int id, const uint8_t *g, size_t glen, const uint8_t ipn[6]) {
+    struct sim *s = c;
+    if (glen != 16) return -1;
+    memcpy(s->igtk, g, 16);
+    memcpy(s->ipn, ipn, 6);
+    s->igtk_id = id;
+    s->igtk_installs++;
     return 0;
 }
 static void cb_rand(void *c, uint8_t *b, size_t n) {
@@ -243,6 +330,18 @@ static size_t gtk_kd(uint8_t *kd, int with_rsn, const uint8_t *ie, size_t ielen,
     return gtk_kd_n(kd, with_rsn, ie, ielen, keyid, gtk, 16);
 }
 
+static size_t append_igtk_kd(uint8_t *kd, size_t off, int keyid, const uint8_t ipn[6], const uint8_t *igtk, size_t len) {
+    kd[off++] = 0xdd;
+    kd[off++] = (uint8_t)(12 + len);
+    kd[off++] = 0x00; kd[off++] = 0x0f; kd[off++] = 0xac; kd[off++] = 9;
+    kd[off++] = (uint8_t)(keyid & 0xff);
+    kd[off++] = (uint8_t)(keyid >> 8);
+    memcpy(kd + off, ipn, 6);
+    off += 6;
+    memcpy(kd + off, igtk, len);
+    return off + len;
+}
+
 static int ap_mic_ok(const uint8_t *kck, const uint8_t *f, size_t n) {
     uint8_t mic[16];
     mtk_eapol_mic(kck, f, n, MTK_EAPOL_MIC, mic);
@@ -252,7 +351,7 @@ static int ap_mic_ok(const uint8_t *kck, const uint8_t *f, size_t n) {
 static void test_handshake(void) {
     struct sim sim;
     struct mtk_supp s;
-    struct mtk_supp_ops ops = {&sim, cb_send, cb_ptk, cb_gtk, cb_rand};
+    struct mtk_supp_ops ops = {&sim, cb_send, cb_ptk, cb_gtk, cb_rand, cb_igtk};
     uint8_t pmk[32], anonce[32], ptk[48], f[MTK_EAPOL_MAX], kd[128], gtk1[16], gtk2[16], rsc[8] = {5, 0, 0, 0, 0, 0, 0, 0};
     uint8_t ie[22];
     size_t n;
@@ -385,9 +484,35 @@ static void test_handshake(void) {
     expect("rekey: new TK installed, msg4 under the old PTK", sim.ptk_installs == 2 && !memcmp(sim.tk, ptk2 + 32, 16) &&
                                                                sim.last_protect);
 
+    // PMF IGTK KDE (00-0F-AC:9) in rekey msg3 and group key handshake
+    {
+        uint8_t igtk4[16], igtk5[16], ipn4[6] = {1, 2, 3, 4, 5, 6}, ipn5[6] = {9, 8, 7, 6, 5, 4};
+        for (int i = 0; i < 16; i++) { igtk4[i] = (uint8_t)(0x50 + i); igtk5[i] = (uint8_t)(0x70 + i); }
+        kl = gtk_kd(kd, 0, NULL, 0, 2, gtk2);
+        kl = append_igtk_kd(kd, kl, 4, ipn4, igtk4, 16);
+        n = ap_frame(f, 0x1382, 12, NULL, rsc2, kd, kl, ptk2, ptk2 + 16);
+        expect("group msg1 with IGTK keyid 4 accepted", mtk_supp_rx(&s, f, n) == MTK_SUPP_OK_GTK);
+        expect("IGTK keyid 4 installed with IPN", sim.igtk_installs == 1 && sim.igtk_id == 4 &&
+                                                  !memcmp(sim.igtk, igtk4, 16) && !memcmp(sim.ipn, ipn4, 6));
+        // same IGTK again: deduped
+        n = ap_frame(f, 0x1382, 13, NULL, rsc2, kd, kl, ptk2, ptk2 + 16);
+        expect("same IGTK again: not reinstalled", mtk_supp_rx(&s, f, n) == MTK_SUPP_OK_GTK && sim.igtk_installs == 1);
+        // rotate to IGTK keyid 5
+        kl = gtk_kd(kd, 0, NULL, 0, 2, gtk2);
+        kl = append_igtk_kd(kd, kl, 5, ipn5, igtk5, 16);
+        n = ap_frame(f, 0x1382, 14, NULL, rsc2, kd, kl, ptk2, ptk2 + 16);
+        expect("IGTK rotated to keyid 5", mtk_supp_rx(&s, f, n) == MTK_SUPP_OK_GTK && sim.igtk_installs == 2 &&
+                                          sim.igtk_id == 5 && !memcmp(sim.igtk, igtk5, 16));
+        // invalid IGTK keyid 6 rejected
+        kl = gtk_kd(kd, 0, NULL, 0, 2, gtk2);
+        kl = append_igtk_kd(kd, kl, 6, ipn5, igtk5, 16);
+        n = ap_frame(f, 0x1382, 15, NULL, rsc2, kd, kl, ptk2, ptk2 + 16);
+        expect("invalid IGTK keyid 6 rejected", mtk_supp_rx(&s, f, n) == MTK_SUPP_ERR_KEYDATA && sim.igtk_installs == 2);
+    }
+
     // format checks
     expect("short frame rejected", mtk_supp_rx(&s, f, 50) == MTK_SUPP_ERR_FORMAT);
-    n = ap_frame(f, 0x0089, 12, anonce, NULL, NULL, 0, NULL, NULL);   // descriptor version 1 (TKIP)
+    n = ap_frame(f, 0x0089, 16, anonce, NULL, NULL, 0, NULL, NULL);   // descriptor version 1 (TKIP)
     expect("descriptor version 1 rejected", mtk_supp_rx(&s, f, n) == MTK_SUPP_ERR_FORMAT);
 
     mtk_supp_clear(&s);
@@ -403,6 +528,15 @@ static void test_rsn(void) {
     // WPA2-PSK, CCMP only (the element we send ourselves)
     expect("rsn: WPA2-PSK CCMP", mtk_rsn_parse(PSK_IE, 22, &r) == 0 && r.kind == MTK_SEC_RSN && r.akm == MTK_AKM_PSK &&
                                    r.pairwise == MTK_CIPHER_CCMP && r.group == 4 && r.caps == 0);
+    // WPA2-PSK + PMF capable (28 bytes: MFPC=1, PMKID count=0, BIP-CMAC-128)
+    uint8_t pmf_ie[32];
+    size_t pmf_len = mtk_rsn_ie_psk_pmf(pmf_ie, 4);
+    expect("rsn: WPA2-PSK PMF 28B", pmf_len == 28 && pmf_ie[0] == 0x30 && pmf_ie[1] == 26 &&
+                                      mtk_rsn_parse(pmf_ie, pmf_len, &r) == 0 && r.kind == MTK_SEC_RSN &&
+                                      r.akm == MTK_AKM_PSK && r.pairwise == MTK_CIPHER_CCMP && r.group == 4 &&
+                                      r.caps == MTK_RSN_CAP_MFPC &&
+                                      pmf_ie[22] == 0x00 && pmf_ie[23] == 0x00 &&
+                                      pmf_ie[24] == 0x00 && pmf_ie[25] == 0x0f && pmf_ie[26] == 0xac && pmf_ie[27] == 0x06);
     // WPA/WPA2 mixed: group TKIP, pairwise CCMP + TKIP, AKM PSK, capabilities 0x000c (replay counters)
     static const uint8_t mixed[] = {0x30, 24, 1, 0, 0, 0x0f, 0xac, 2, 2, 0, 0, 0x0f, 0xac, 4, 0, 0x0f, 0xac, 2,
                                     1, 0, 0, 0x0f, 0xac, 2, 0x0c, 0};
@@ -440,10 +574,226 @@ static void test_rsn(void) {
     expect("rsn: other element rejected", mtk_rsn_parse(notrsn, sizeof(notrsn), &r) == -1);
 }
 
+static void det_rng(void *ctx, uint8_t *buf, size_t n) {
+    uint32_t *st = (uint32_t *)ctx;
+    for (size_t i = 0; i < n; i++) {
+        *st = (*st * 1664525u) + 1013904223u;
+        buf[i] = (uint8_t)(*st >> 24);
+    }
+}
+
+static size_t ap_frame_ex(uint8_t *f, uint16_t info, uint64_t replay, const uint8_t *anonce, const uint8_t *rsc,
+                          const uint8_t *kd, size_t kdlen, const uint8_t *kck, const uint8_t *kek, int cmac) {
+    memset(f, 0, MTK_EAPOL_HDR);
+    f[0] = 2; f[1] = 3; f[4] = 2;
+    f[5] = (uint8_t)(info >> 8); f[6] = (uint8_t)info;
+    f[8] = 16;
+    for (int i = 0; i < 8; i++) f[9 + i] = (uint8_t)(replay >> (56 - 8 * i));
+    if (anonce) memcpy(f + 17, anonce, 32);
+    if (rsc) memcpy(f + 65, rsc, 8);
+    size_t dl = 0;
+    if (kd && kek) {
+        uint8_t pad[512];
+        size_t pl = kdlen;
+        memcpy(pad, kd, kdlen);
+        if (pl % 8 || pl < 16) { pad[pl++] = 0xdd; while (pl % 8 || pl < 16) pad[pl++] = 0; }
+        mtk_aes128_wrap(kek, pad, pl, f + MTK_EAPOL_HDR);
+        dl = pl + 8;
+    } else if (kd) {
+        memcpy(f + MTK_EAPOL_HDR, kd, kdlen);
+        dl = kdlen;
+    }
+    f[97] = (uint8_t)(dl >> 8); f[98] = (uint8_t)dl;
+    size_t n = MTK_EAPOL_HDR + dl;
+    f[2] = (uint8_t)((n - 4) >> 8); f[3] = (uint8_t)(n - 4);
+    if (kck) {
+        uint8_t mic[16];
+        if (cmac) mtk_eapol_mic_cmac(kck, f, n, MTK_EAPOL_MIC, mic);
+        else      mtk_eapol_mic(kck, f, n, MTK_EAPOL_MIC, mic);
+        memcpy(f + MTK_EAPOL_MIC, mic, 16);
+    }
+    return n;
+}
+
+static int ap_mic_cmac_ok(const uint8_t *kck, const uint8_t *f, size_t n) {
+    uint8_t mic[16];
+    mtk_eapol_mic_cmac(kck, f, n, MTK_EAPOL_MIC, mic);
+    return !memcmp(mic, f + MTK_EAPOL_MIC, 16);
+}
+
+static void run_sae_mode(int h2e, int with_token) {
+    const char *tag = h2e ? (with_token ? "SAE H2E+token" : "SAE H2E")
+                          : (with_token ? "SAE H&P+token" : "SAE H&P");
+    uint32_t s_sta = 0x13579bdfu + (uint32_t)(h2e * 17 + with_token * 31);
+    uint32_t s_ap  = 0x2468ace0u + (uint32_t)(h2e * 23 + with_token * 37);
+    struct mtk_sae sta, ap;
+    uint8_t c_sta[MTK_SAE_MAX_BODY], c_ap[MTK_SAE_MAX_BODY], cf_sta[MTK_SAE_MAX_BODY], cf_ap[MTK_SAE_MAX_BODY];
+    size_t n_c_sta, n_c_ap, n_cf_sta = 0, n_cf_ap = 0;
+
+    expect(tag, mtk_sae_start(&sta, (const uint8_t *)"correct horse", 13, (const uint8_t *)"yc811", 5,
+                              SPA, AA, h2e, det_rng, &s_sta) == 0);
+    expect("SAE AP start", mtk_sae_start(&ap, (const uint8_t *)"correct horse", 13, (const uint8_t *)"yc811", 5,
+                                         AA, SPA, h2e, det_rng, &s_ap) == 0);
+    expect("SAE STA and AP derive identical PWE", !memcmp(sta.pwe, ap.pwe, 65));
+    if (!with_token) hexline(h2e ? "sae_pwe_h2e" : "sae_pwe_hnp", sta.pwe, 65);
+
+    n_c_sta = mtk_sae_build_commit(&sta, c_sta, sizeof(c_sta));
+    n_c_ap  = mtk_sae_build_commit(&ap,  c_ap,  sizeof(c_ap));
+    expect("SAE initial commit length == 104", n_c_sta == 104 && n_c_ap == 104);
+
+    if (with_token) {
+        // Simulate AP responding with status 76 (ANTI_CLOGGING_TOKEN_REQUIRED)
+        uint8_t tok_frame[64];
+        static const uint8_t tok[16] = {0xde,0xad,0xbe,0xef,1,2,3,4,5,6,7,8,9,10,11,12};
+        size_t tlen = 0;
+        tok_frame[0] = 3; tok_frame[1] = 0;
+        tok_frame[2] = 1; tok_frame[3] = 0;
+        tok_frame[4] = 76; tok_frame[5] = 0;
+        tok_frame[6] = 19; tok_frame[7] = 0;
+        if (h2e) {
+            tok_frame[8] = 0xff; tok_frame[9] = 17; tok_frame[10] = 93;
+            memcpy(tok_frame + 11, tok, 16);
+            tlen = 27;
+        } else {
+            memcpy(tok_frame + 8, tok, 16);
+            tlen = 24;
+        }
+        size_t retry_len = 0;
+        int trc = mtk_sae_rx_auth(&sta, tok_frame, tlen, c_sta, sizeof(c_sta), &retry_len);
+        expect("SAE status=76 triggers commit resend", trc == MTK_SAE_RESEND_COMMIT && sta.tokens_seen == 1);
+        if (h2e) {
+            expect("SAE H2E token container IE appended", retry_len == 104 + 19 && c_sta[104] == 0xff &&
+                                                          c_sta[105] == 17 && c_sta[106] == 93 &&
+                                                          !memcmp(c_sta + 107, tok, 16));
+        } else {
+            expect("SAE H&P raw token inserted before scalar", retry_len == 104 + 16 && !memcmp(c_sta + 8, tok, 16));
+            // Strip token before feeding to peer mtk_sae_rx_auth (simulating AP stripping its own token)
+            memmove(c_sta + 8, c_sta + 24, 96);
+            retry_len = 104;
+        }
+        n_c_sta = retry_len;
+    }
+
+    // Negative check: reflection attack (STA receives its own Commit)
+    {
+        struct mtk_sae copy = sta;
+        uint8_t dummy[MTK_SAE_MAX_BODY];
+        size_t dlen = 0;
+        uint8_t refl[104];
+        memcpy(refl, c_sta, 104);
+        expect("SAE rejects reflected own commit", mtk_sae_rx_auth(&copy, refl, 104, dummy, sizeof(dummy), &dlen) == MTK_SAE_ERR_COMMIT);
+        // Invalid scalar = 1
+        memset(refl + 8, 0, 32); refl[39] = 1;
+        expect("SAE rejects scalar == 1", mtk_sae_rx_auth(&copy, refl, 104, dummy, sizeof(dummy), &dlen) == MTK_SAE_ERR_COMMIT);
+    }
+
+    // Exchange Commits -> both build Confirms
+    expect("SAE STA rx AP commit -> send confirm",
+           mtk_sae_rx_auth(&sta, c_ap, n_c_ap, cf_sta, sizeof(cf_sta), &n_cf_sta) == MTK_SAE_SEND_CONFIRM && n_cf_sta == 40);
+    expect("SAE AP rx STA commit -> send confirm",
+           mtk_sae_rx_auth(&ap, c_sta, n_c_sta, cf_ap, sizeof(cf_ap), &n_cf_ap) == MTK_SAE_SEND_CONFIRM && n_cf_ap == 40);
+    expect("SAE STA and AP derive identical KCK/PMK/PMKID",
+           !memcmp(sta.kck, ap.kck, 32) && !memcmp(sta.pmk, ap.pmk, 32) && !memcmp(sta.pmkid, ap.pmkid, 16));
+
+    // Retransmitted AP Commit while STA is CONFIRMED -> STA resends Confirm with send_confirm=2
+    {
+        uint8_t cf2[MTK_SAE_MAX_BODY];
+        size_t n_cf2 = 0;
+        expect("SAE retransmitted commit resends confirm",
+               mtk_sae_rx_auth(&sta, c_ap, n_c_ap, cf2, sizeof(cf2), &n_cf2) == MTK_SAE_SEND_CONFIRM &&
+               n_cf2 == 40 && cf2[6] == 2 && cf2[7] == 0);
+    }
+
+    // Tampered Confirm rejected
+    {
+        struct mtk_sae copy = sta;
+        uint8_t bad_cf[40], dummy[64];
+        size_t dlen = 0;
+        memcpy(bad_cf, cf_ap, 40);
+        bad_cf[12] ^= 0x80;
+        expect("SAE bad confirm rejected", mtk_sae_rx_auth(&copy, bad_cf, 40, dummy, sizeof(dummy), &dlen) == MTK_SAE_ERR_CONFIRM);
+    }
+
+    // Valid Confirms accepted
+    {
+        uint8_t dummy[64];
+        size_t dlen = 0;
+        expect("SAE STA accepts AP confirm", mtk_sae_rx_auth(&sta, cf_ap, n_cf_ap, dummy, sizeof(dummy), &dlen) == MTK_SAE_OK_DONE);
+        expect("SAE AP accepts STA confirm", mtk_sae_rx_auth(&ap, cf_sta, n_cf_sta, dummy, sizeof(dummy), &dlen) == MTK_SAE_OK_DONE);
+    }
+
+    // Run full WPA3-SAE 4-way handshake (descriptor version 0, KDF-SHA256, AES-CMAC, RSNE+RSNXE, IGTK)
+    if (h2e && !with_token) {
+        struct sim sim;
+        struct mtk_supp supp;
+        struct mtk_supp_ops ops = {&sim, cb_send, cb_ptk, cb_gtk, cb_rand, cb_igtk};
+        uint8_t own[32], ap_rsn[28], rsnxe[3], anonce[32], ptk[48], f[MTK_EAPOL_MAX], kd[192];
+        uint8_t gtk[16], igtk[16], rsc[8] = {7,0,0,0,0,0,0,0}, ipn[6] = {1,2,3,4,5,6};
+        memset(&sim, 0, sizeof(sim));
+        for (int i = 0; i < 32; i++) anonce[i] = (uint8_t)(0x90 + i);
+        for (int i = 0; i < 16; i++) { gtk[i] = (uint8_t)(0x20 + i); igtk[i] = (uint8_t)(0x60 + i); }
+        size_t own_len = mtk_rsn_ie_sae(own, 4);
+        own_len += mtk_rsnxe_h2e(own + own_len);
+        mtk_rsn_ie_sae(ap_rsn, 4);
+        mtk_rsnxe_h2e(rsnxe);
+        expect("WPA3-SAE own_ie = 28B RSNE + 3B RSNXE", own_len == 31 && own[28] == 0xf4 && own[30] == 0x20);
+        mtk_supp_init_ex(&supp, &ops, sta.pmk, AA, SPA, own, own_len, ap_rsn, sizeof(ap_rsn), MTK_AKM_SAE);
+
+        // Wrong descriptor version (2) rejected in SAE mode
+        size_t n = ap_frame_ex(f, 0x008a, 1, anonce, NULL, NULL, 0, NULL, NULL, 1);
+        expect("WPA3-SAE rejects descriptor version 2", mtk_supp_rx(&supp, f, n) == MTK_SUPP_ERR_FORMAT);
+
+        // M1 (ver=0 -> 0x0088) -> M2 (0x0108, AES-CMAC, carries RSNE + RSNXE)
+        n = ap_frame_ex(f, 0x0088, 1, anonce, NULL, NULL, 0, NULL, NULL, 1);
+        expect("WPA3-SAE M1 answered", mtk_supp_rx(&supp, f, n) == MTK_SUPP_OK_M2);
+        expect("WPA3-SAE M2 key info 0x0108 and 31B key data",
+               sim.last[5] == 0x01 && sim.last[6] == 0x08 && sim.last[98] == 31 && !memcmp(sim.last + 99, own, 31));
+        mtk_wpa_ptk_sha256(ap.pmk, AA, SPA, anonce, sim.last + 17, ptk);
+        expect("WPA3-SAE M2 AES-CMAC verifies at AP", ap_mic_cmac_ok(ptk, sim.last, sim.last_len));
+
+        // M3 (0x13c8) carrying AP RSNE + RSNXE + GTK + IGTK
+        size_t kl = gtk_kd(kd, 1, ap_rsn, sizeof(ap_rsn), 1, gtk);
+        memcpy(kd + kl, rsnxe, 3); kl += 3;
+        kl = append_igtk_kd(kd, kl, 4, ipn, igtk, 16);
+        n = ap_frame_ex(f, 0x13c8, 2, anonce, rsc, kd, kl, ptk, ptk + 16, 1);
+        expect("WPA3-SAE M3 accepted -> M4 + PTK + GTK + IGTK", mtk_supp_rx(&supp, f, n) == MTK_SUPP_OK_DONE);
+        expect("WPA3-SAE M4 key info 0x0308 and AES-CMAC",
+               sim.last[5] == 0x03 && sim.last[6] == 0x08 && ap_mic_cmac_ok(ptk, sim.last, sim.last_len));
+        expect("WPA3-SAE PTK/GTK/IGTK installed",
+               sim.ptk_installs == 1 && !memcmp(sim.tk, ptk + 32, 16) &&
+               sim.gtk_installs == 1 && !memcmp(sim.gtk, gtk, 16) &&
+               sim.igtk_installs == 1 && sim.igtk_id == 4 && !memcmp(sim.igtk, igtk, 16));
+    }
+
+    // Wrong password -> Confirm fails
+    if (!with_token) {
+        struct mtk_sae bad_ap;
+        uint8_t bc[MTK_SAE_MAX_BODY], bcf[MTK_SAE_MAX_BODY], scf[MTK_SAE_MAX_BODY];
+        size_t n_bc, n_bcf = 0, n_scf = 0;
+        uint32_t s1 = 0x55aa1122u, s2 = 0x3344ccdd;
+        mtk_sae_start(&sta, (const uint8_t *)"correct horse", 13, (const uint8_t *)"yc811", 5, SPA, AA, h2e, det_rng, &s1);
+        mtk_sae_start(&bad_ap, (const uint8_t *)"wrong horse!!", 13, (const uint8_t *)"yc811", 5, AA, SPA, h2e, det_rng, &s2);
+        n_c_sta = mtk_sae_build_commit(&sta, c_sta, sizeof(c_sta));
+        n_bc = mtk_sae_build_commit(&bad_ap, bc, sizeof(bc));
+        mtk_sae_rx_auth(&sta, bc, n_bc, scf, sizeof(scf), &n_scf);
+        mtk_sae_rx_auth(&bad_ap, c_sta, n_c_sta, bcf, sizeof(bcf), &n_bcf);
+        uint8_t dummy[64];
+        size_t dlen = 0;
+        expect("SAE wrong password fails confirm", mtk_sae_rx_auth(&sta, bcf, n_bcf, dummy, sizeof(dummy), &dlen) == MTK_SAE_ERR_CONFIRM);
+    }
+
+    mtk_sae_clear(&sta);
+    mtk_sae_clear(&ap);
+}
+
 int main(void) {
     test_crypto();
     test_handshake();
     test_rsn();
+    run_sae_mode(1, 0);
+    run_sae_mode(1, 1);
+    run_sae_mode(0, 0);
+    run_sae_mode(0, 1);
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

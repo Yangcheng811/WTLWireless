@@ -9,7 +9,7 @@ cd "$(dirname "$0")"
 OUT=../out/tests
 mkdir -p "$OUT"
 clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
-  mtk_wpa_test.c ../src/core/MtkCrypto.c ../src/core/MtkSupp.c -o "$OUT/mtk_wpa_test"
+  mtk_wpa_test.c ../src/core/MtkCrypto.c ../src/core/MtkP256.c ../src/core/MtkSae.c ../src/core/MtkSupp.c -o "$OUT/mtk_wpa_test"
 clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
   mtk_super_test.c ../src/core/MtkSuper.c -o "$OUT/mtk_super_test"
 clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer   mtk_rxdrop_test.c -o "$OUT/mtk_rxdrop_test"

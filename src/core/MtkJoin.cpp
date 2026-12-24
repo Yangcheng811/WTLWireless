@@ -16,6 +16,7 @@
 
 #include "WTLWireless.hpp"
 #include "MtkCrypto.h"
+#include <pexpert/pexpert.h>
 
 namespace {
 constexpr uint8_t UNI_BSS_INFO_UPDATE = 0x02, UNI_STA_REC_UPDATE = 0x03, UNI_EDCA_UPDATE = 0x04, UNI_ROC = 0x27;
@@ -23,9 +24,9 @@ constexpr uint16_t BSS_IDX = 0, AP_WCID = 1, BMC_WCID = 19;   // BMC = MT792x_WT
 constexpr uint8_t RATE_IDX_OFDM6 = 18;                        // fixed-rate table: 14 + 4 (OFDM 6 Mb/s)
 constexpr uint32_t WTBL_UPDATE = 0x820d4380, WTBL_ITCR = 0x820d43b0, WTBL_ITDR0 = 0x820d43b8, WTBL_ITDR1 = 0x820d43bc;
 constexpr uint16_t STA_REC_KEY_V3 = 0x27;                     // struct sta_rec_sec_uni
-constexpr uint8_t CIPHER_NONE = 0, CIPHER_TKIP = 2, CIPHER_CCMP = 4;   // CONNAC3_CIPHER_*
+constexpr uint8_t CIPHER_NONE = 0, CIPHER_TKIP = 2, CIPHER_CCMP = 4, CIPHER_BIP_CMAC_128 = 6;   // CONNAC3_CIPHER_*
 constexpr uint8_t SEC_MODE_OPEN = 0, SEC_MODE_WPA2_PSK = 7;            // mt7925.h MODE_*
-constexpr uint32_t JOIN_PHASE_TICKS = 150, JOIN_ROC_TICKS = 1000, JOIN_HANDSHAKE_TICKS = 10000;
+constexpr uint32_t JOIN_PHASE_TICKS = 150, JOIN_SAE_PHASE_TICKS = 300, JOIN_ROC_TICKS = 1000, JOIN_HANDSHAKE_TICKS = 10000;
 constexpr int JOIN_TRIES = 4;
 constexpr uint32_t CM_PERIOD_TICKS = 100, CM_IDLE_RESCAN_TICKS = 15000, CM_WANT_RESCAN_TICKS = 5000,
                    CM_WANT_RESCAN_SLOW_TICKS = 15000, CM_WANT_FALLBACK_TICKS = 30000, CM_USER_SCAN_GRACE_TICKS = 10000,
@@ -253,7 +254,7 @@ int WTLWireless::staRec(uint8_t state, bool newly, uint16_t aidArg) {
     if (ht) {
         uint8_t af = apAmpdu & 3, mm = (apAmpdu >> 2) & 7;
         if (vht && ((apVhtCap >> 23) & 7) > af) af = (apVhtCap >> 23) & 7;
-        p[7] = (uint8_t)(af | (mm << 2));       // ampdu: factor | density
+        p[7] = (uint8_t)((af & 3) | (mm << 2)); // ampdu: factor | density
         p[10] = af;                             // max_ampdu_len
     }
     // Linux mt7925_mcu_sta_cmd order: BASIC, PHY, HT, VHT, ..., RA, STATE, MLD, HDR_TRANS
@@ -364,6 +365,37 @@ int WTLWireless::staKey(bool pairwise, uint8_t keyId, const uint8_t *key, uint8_
     return rc;
 }
 
+// MT7925 STA_REC_KEY_V3 BIP-CMAC-128 batch update (mt7925_mcu_sta_key_tlv):
+// installs the 16-byte IGTK paired with the 16-byte CCMP GTK (32 bytes total, key_id = GTK's key index) on BMC_WCID.
+int WTLWireless::staBipKey(uint8_t gtkKeyId, const uint8_t gtk[16], const uint8_t igtk[16], bool add) {
+    Msg m;
+    m.init(8);
+    m.b[0] = BSS_IDX;
+    m.b[1] = BMC_WCID & 0xff;
+    m.b[4] = 1;                                 // is_tlv_append
+    m.b[5] = 0x0e;                              // muar_idx for broadcast record
+    m.b[6] = BMC_WCID >> 8;
+    uint8_t *k = m.tlv(STA_REC_KEY_V3, 68);
+    k[4] = add ? 1 : 0;                         // add
+    k[5] = 0;                                   // tx_key
+    k[6] = 0;                                   // key_type (group)
+    k[7] = 0;                                   // is_authenticator
+    memcpy(k + 8, tgtBssid, 6);                 // peer_addr
+    k[14] = BSS_IDX;
+    k[15] = CIPHER_BIP_CMAC_128;                // CONNAC3_CIPHER_BIP_CMAC_128 = 6
+    k[16] = gtkKeyId;                           // paired CCMP GTK key index
+    k[17] = 32;                                 // 16B CCMP GTK + 16B BIP-CMAC-128 IGTK
+    k[18] = (uint8_t)BMC_WCID;
+    k[19] = 1;                                  // mgmt_prot
+    if (add) {
+        memcpy(k + 20, gtk, 16);
+        memcpy(k + 36, igtk, 16);
+    }
+    int rc = uniCmd(UNI_STA_REC_UPDATE, m.b, m.n, false, nullptr, 0, nullptr);
+    mtk_zero(m.b, sizeof(m.b));
+    return rc;
+}
+
 int WTLWireless::roc(bool acquire) {
     uint8_t req[4 + 24] = {};
     uint8_t *t = req + 4;
@@ -432,8 +464,17 @@ uint8_t *WTLWireless::assocIes(uint8_t *p, bool ht) {
     static const uint8_t ext2[4] = {0x30, 0x48, 0x60, 0x6c};
     *p++ = 1; *p++ = 8; memcpy(p, tgtCh > 14 ? rates5 : rates2, 8); p += 8;
     if (tgtCh <= 14) { *p++ = 50; *p++ = 4; memcpy(p, ext2, 4); p += 4; }
-    if (tgtRsn) p += mtk_rsn_ie_psk(p, tgtGroup);
-    if (!ht) return p;
+    if (tgtRsn) {
+        if (tgtSae)         p += mtk_rsn_ie_sae(p, tgtGroup);
+        else if (tgtPsk256) p += mtk_rsn_ie_psk256(p, tgtGroup);
+        else                p += tgtUsePmf26 ? mtk_rsn_ie_psk_pmf(p, tgtGroup) : mtk_rsn_ie_psk(p, tgtGroup);
+        if (tgtH2e)         p += mtk_rsnxe_h2e(p);   // RSNXE right after RSN IE (matches ForbiddenItlwm & MtkSec)
+    }
+    static const uint8_t appleDevIe[9] = {0xdd, 0x07, 0x00, 0x17, 0xf2, 0x0a, 0x00, 0x01, 0x04};
+    if (!ht) {
+        if (feMode == MTK_FE_NATIVE) { memcpy(p, appleDevIe, sizeof(appleDevIe)); p += sizeof(appleDevIe); }
+        return p;
+    }
     *p++ = 45; *p++ = 26;                       // HT Capabilities
     uint8_t *h = p;
     bzero(h, 26);
@@ -453,7 +494,13 @@ uint8_t *WTLWireless::assocIes(uint8_t *p, bool ht) {
     }
     static const uint8_t wmm[9] = {0xdd, 0x07, 0x00, 0x50, 0xf2, 0x02, 0x00, 0x01, 0x00};   // WMM information
     memcpy(p, wmm, 9);
-    return p + 9;
+    p += 9;
+    if (feMode == MTK_FE_NATIVE) {
+        // Apple Device IE (WCLWnmAgent::addAppleDeviceIE): required by iOS SoftAP in hidden Instant Hotspot mode
+        memcpy(p, appleDevIe, sizeof(appleDevIe));
+        p += sizeof(appleDevIe);
+    }
+    return p;
 }
 
 // ---------------------------------------------------------------- join machine (tick)
@@ -466,16 +513,23 @@ void WTLWireless::mgmtHeader(uint8_t *f, uint8_t fc0) {
     memcpy(f + 16, tgtBssid, 6);
 }
 
-// Open-system authentication: algorithm 0, transaction 1. The response is caught by noteMgmt (wantFc 0xb0).
+// Open-system authentication (alg 0, seq 1) or WPA3-SAE Commit/Confirm (alg 3, body in saeTxBody).
+// The response is caught by noteMgmt (wantFc 0xb0).
 void WTLWireless::sendAuth() {
-    uint8_t f[30];
+    uint8_t f[24 + MTK_SAE_MAX_BODY];
     mgmtHeader(f, 0xb0);
-    put16(f + 24, 0); put16(f + 26, 1); put16(f + 28, 0);
+    uint32_t flen = 30;
+    if (tgtSae && saeTxLen >= 6 && saeTxLen <= MTK_SAE_MAX_BODY) {
+        memcpy(f + 24, saeTxBody, saeTxLen);
+        flen = 24u + saeTxLen;
+    } else {
+        put16(f + 24, 0); put16(f + 26, 1); put16(f + 28, 0);
+    }
     mgmtLen = 0;
     wantFc = 0xb0;
-    if (txMgmt(f, 30, 11)) authTx++;
+    if (txMgmt(f, flen, 11)) authTx++;
     joinTries++;
-    joinPhaseEnd = ticks + JOIN_PHASE_TICKS;
+    joinPhaseEnd = ticks + (tgtSae ? JOIN_SAE_PHASE_TICKS : JOIN_PHASE_TICKS);
 }
 
 // Association request (HT/VHT + WMM on the first pass when the AP offers HT, legacy on the second)
@@ -505,9 +559,75 @@ bool WTLWireless::joinStart(int idx) {
     memcpy(tgtIe, b.ie, tgtIeLen);
     tgtRsn = b.sec == MTK_SEC_RSN;
     tgtGroup = b.group;
+    tgtSae = tgtRsn && wantHasPass && (b.akm & MTK_AKM_SAE) &&
+             (wantAkmHint == MTK_AKM_SAE || !(b.akm & MTK_AKM_PSK) || (b.flags & MTK_BSS_MFPR));
+    tgtH2e = tgtSae && ((b.rsnxe & 0x20) != 0);
+    tgtPsk256 = tgtRsn && !tgtSae && (b.akm & MTK_AKM_PSK256) &&
+                (wantAkmHint == MTK_AKM_PSK256 || !(b.akm & MTK_AKM_PSK));
+    uint32_t pmf26 = 1;
+    PE_parse_boot_argn("mtkpmf26", &pmf26, sizeof(pmf26));
+    tgtUsePmf26 = tgtRsn && !tgtSae && !tgtPsk256 && pmf26 != 0 && (b.flags & MTK_BSS_MFPC) && (b.akm & MTK_AKM_SAE);
+    mtk_sae_clear(&sae);
+    mtk_zero(saePmk, sizeof(saePmk));
+    mtk_zero(saeTxBody, sizeof(saeTxBody));
+    saeTxLen = 0;
+    saeLastRc = 0;
+    if (tgtSae) {
+        if (mtk_sae_start(&sae, wantPass, wantPassLen, (const uint8_t *)tgtSsid, tgtSsidLen, mac, tgtBssid,
+                          tgtH2e ? 1 : 0, &WTLWireless::secRandom, this) != 0) {
+            setProperty("MtkW5Sae", "start_failed");
+            return false;
+        }
+        saeTxLen = (uint16_t)mtk_sae_build_commit(&sae, saeTxBody, sizeof(saeTxBody));
+        if (!saeTxLen) { mtk_sae_clear(&sae); return false; }
+        char sp[96];
+        snprintf(sp, sizeof(sp), "h2e=%u st=%d rxst=%u rc=0 c=%u cf=%u tok=%u",
+                 tgtH2e ? 1u : 0u, sae.state, sae.last_rx_status, sae.commits_built, sae.confirms_built, sae.tokens_seen);
+        setProperty("MtkW5Sae", sp);
+    } else if (tgtRsn && wantHasPass && !wantHasPmk) {
+        mtk_wpa_pmk(wantPass, wantPassLen, (const uint8_t *)tgtSsid, tgtSsidLen, saePmk);
+    }
     tgtRsnIeLen = 0;
-    for (const uint8_t *ie = tgtIe, *end = tgtIe + tgtIeLen; ie + 2 <= end && ie + 2 + ie[1] <= end; ie += 2 + ie[1])
-        if (ie[0] == 48 && (uint32_t)ie[1] + 2 <= sizeof(tgtRsnIe)) { tgtRsnIeLen = (uint16_t)(ie[1] + 2); memcpy(tgtRsnIe, ie, tgtRsnIeLen); break; }
+    const uint8_t *rsnxeIe = nullptr;
+    uint16_t rsnxeLen = 0;
+    for (const uint8_t *ie = tgtIe, *end = tgtIe + tgtIeLen; ie + 2 <= end && ie + 2 + ie[1] <= end; ie += 2 + ie[1]) {
+        if (ie[0] == 48 && !tgtRsnIeLen && (uint32_t)ie[1] + 2 <= sizeof(tgtRsnIe)) {
+            tgtRsnIeLen = (uint16_t)(ie[1] + 2);
+            memcpy(tgtRsnIe, ie, tgtRsnIeLen);
+        } else if (ie[0] == 244 && !rsnxeIe) {
+            rsnxeIe = ie;
+            rsnxeLen = (uint16_t)(ie[1] + 2);
+        }
+    }
+    {
+        static const char hex[] = "0123456789abcdef";
+        char rsnHex[128];
+        size_t pos = 0;
+        uint16_t showLen = tgtRsnIeLen > 48 ? 48 : tgtRsnIeLen;
+        for (uint16_t i = 0; i < showLen && pos + 2 < sizeof(rsnHex); i++) {
+            rsnHex[pos++] = hex[tgtRsnIe[i] >> 4];
+            rsnHex[pos++] = hex[tgtRsnIe[i] & 0xf];
+        }
+        rsnHex[pos] = 0;
+        char rsnProp[180];
+        snprintf(rsnProp, sizeof(rsnProp), "len=%u akm=0x%x fl=0x%x pmf26=%u %s",
+                 tgtRsnIeLen, b.akm, b.flags, tgtUsePmf26 ? 1u : 0u, tgtRsnIeLen ? rsnHex : "none");
+        setProperty("MtkW5TargetRsn", rsnProp);
+
+        char xeHex[64];
+        if (rsnxeIe && rsnxeLen) {
+            size_t xp = 0;
+            uint16_t xShow = rsnxeLen > 24 ? 24 : rsnxeLen;
+            for (uint16_t i = 0; i < xShow && xp + 2 < sizeof(xeHex); i++) {
+                xeHex[xp++] = hex[rsnxeIe[i] >> 4];
+                xeHex[xp++] = hex[rsnxeIe[i] & 0xf];
+            }
+            xeHex[xp] = 0;
+        } else {
+            strlcpy(xeHex, "none", sizeof(xeHex));
+        }
+        setProperty("MtkW5TargetRsnxe", xeHex);
+    }
     secCipher = CIPHER_NONE;                     // the association runs with the open values; the keys change it
     tgtFound = true;
     memcpy(cmLastBssid, tgtBssid, 6);
@@ -536,7 +656,8 @@ bool WTLWireless::joinStart(int idx) {
     safeSsid(tgtSsid, tgtSsidLen, shown);
     setProperty("MtkTargetSsid", shown);
     char t[96];
-    snprintf(t, sizeof(t), "W5 joining %s (ch %u, %s, rssi %d)", shown, tgtCh, tgtRsn ? "wpa2" : "open", tgtRssi);
+    snprintf(t, sizeof(t), "W5 joining %s (ch %u, %s, rssi %d)", shown, tgtCh,
+             tgtSae ? (tgtH2e ? "wpa3-sae-h2e" : "wpa3-sae") : tgtPsk256 ? "wpa2-sha256" : tgtRsn ? "wpa2" : "open", tgtRssi);
     step(t);
     return true;
 }
@@ -554,19 +675,62 @@ void WTLWireless::joinService() {
         }
         if ((int32_t)(ticks - joinDeadline) >= 0) joinFail(MTK_JOIN_ROC);
         return;
-    case 2: {                                   // authentication
+    case 2: {                                   // authentication (Open or WPA3-SAE Commit/Confirm)
         if (mgmtLen) {
-            uint16_t alg = le16(mgmt + 24), seq = le16(mgmt + 26), st = le16(mgmt + 28);
+            uint8_t rx[512];
+            uint32_t rxLen = mgmtLen > sizeof(rx) ? (uint32_t)sizeof(rx) : mgmtLen;
+            memcpy(rx, mgmt, rxLen);
             mgmtLen = 0;
-            wantFc = 0;
+            uint16_t alg = rxLen >= 26 ? le16(rx + 24) : 0;
+            uint16_t seq = rxLen >= 28 ? le16(rx + 26) : 0;
+            uint16_t st  = rxLen >= 30 ? le16(rx + 28) : 0;
             setNum("MtkW5AuthResp", (uint32_t)alg << 16 | (uint32_t)seq << 8 | st);
-            if (alg == 0 && seq == 2 && st == 0) { joinState = 3; joinTries = 0; sendAssoc(); }
-            else joinFail(MTK_JOIN_AUTH_REJECT);
+            if (!tgtSae) {
+                wantFc = 0;
+                if (alg == 0 && seq == 2 && st == 0) { joinState = 3; joinTries = 0; sendAssoc(); }
+                else joinFail(MTK_JOIN_AUTH_REJECT);
+                return;
+            }
+            uint8_t reply[MTK_SAE_MAX_BODY];
+            size_t replyLen = 0;
+            int rc = rxLen >= 30 ? mtk_sae_rx_auth(&sae, rx + 24, rxLen - 24, reply, sizeof(reply), &replyLen)
+                                 : MTK_SAE_ERR_BAD_FRAME;
+            saeLastRc = rc;
+            {
+                char sp[96];
+                snprintf(sp, sizeof(sp), "h2e=%u st=%d rxst=%u rc=%d c=%u cf=%u tok=%u",
+                         tgtH2e ? 1u : 0u, sae.state, sae.last_rx_status, rc, sae.commits_built, sae.confirms_built, sae.tokens_seen);
+                setProperty("MtkW5Sae", sp);
+            }
+            if (rc == MTK_SAE_DROP) {
+                return;
+            } else if (rc == MTK_SAE_RESEND_COMMIT || rc == MTK_SAE_SEND_CONFIRM) {
+                memcpy(saeTxBody, reply, replyLen);
+                saeTxLen = (uint16_t)replyLen;
+                mtk_zero(reply, sizeof(reply));
+                joinTries = 0;
+                sendAuth();
+                return;
+            } else if (rc == MTK_SAE_OK_DONE) {
+                wantFc = 0;
+                memcpy(saePmk, sae.pmk, 32);
+                joinState = 3;
+                joinTries = 0;
+                sendAssoc();
+                return;
+            }
+            wantFc = 0;
+            joinFail(rc == MTK_SAE_ERR_CONFIRM ? MTK_JOIN_WRONG_KEY : MTK_JOIN_AUTH_REJECT);
             return;
         }
         if ((int32_t)(ticks - joinPhaseEnd) >= 0) {
-            if (joinTries < JOIN_TRIES) sendAuth();
-            else joinFail(MTK_JOIN_AUTH_TIMEOUT);
+            if (joinTries < JOIN_TRIES) {
+                if (tgtSae && sae.state == MTK_SAE_CONFIRMED)
+                    saeTxLen = (uint16_t)mtk_sae_build_confirm(&sae, saeTxBody, sizeof(saeTxBody));
+                sendAuth();
+            } else {
+                joinFail(MTK_JOIN_AUTH_TIMEOUT);
+            }
         }
         return;
     }
@@ -643,7 +807,8 @@ void WTLWireless::joinUp() {
     reportLink();
     char shown[33], s[96];
     safeSsid(tgtSsid, tgtSsidLen, shown);
-    snprintf(s, sizeof(s), "W5 pass: associated to %s (ch %u, aid %u, %s)", shown, tgtCh, aid, tgtRsn ? "wpa2, keys installed" : "open");
+    snprintf(s, sizeof(s), "W5 pass: associated to %s (ch %u, aid %u, %s)", shown, tgtCh, aid,
+             tgtSae ? "wpa3-sae, keys installed" : tgtRsn ? "wpa2, keys installed" : "open");
     step(s);
 }
 
@@ -675,8 +840,11 @@ void WTLWireless::joinTeardown(uint16_t reason) {
         uint8_t f[26];
         mgmtHeader(f, 0xc0);
         put16(f + 24, reason);
-        txMgmt(f, 26, 12);
+        txMgmt(f, 26, 12, 0x10, 0, pmfActive());
     }
+    bool hadPtk = ptkInstalled, hadGtk = supp.gtk_installed != 0;
+    uint8_t oldGtkId = gtkId;
+    uint8_t oldGtkLen = (supp.gtk_len == 32) ? 32 : 16;
     // state first: the firmware commands below poll the RX ring, and a second deauth seen there must not re-arm
     linkUp = false;
     portOpen = false;
@@ -690,11 +858,13 @@ void WTLWireless::joinTeardown(uint16_t reason) {
     if (rocHeld) { roc(false); rocHeld = false; }
     wantFc = 0;
     mgmtLen = 0;
+    secCipher = CIPHER_NONE;
     if (prev) {
+        if (hadPtk) staKey(true, 0, nullptr, 16, false);
+        if (hadGtk) staKey(false, oldGtkId, nullptr, oldGtkLen, false);
         staRemove();                            // joinStart added the record, whatever state the join reached
         bssInfo(false);
     }
-    secCipher = CIPHER_NONE;
     deauthPending = false;
     reportLink();
 }
@@ -714,7 +884,8 @@ int WTLWireless::cmPick() {
         if (b.ssidLen != wantSsidLen || memcmp(b.ssid, wantSsid, wantSsidLen)) continue;
         bool bssidMatch = !bssidSet || !memcmp(b.bssid, wantBssid, 6);
         if (bssidMatch) seen = true;
-        if (!bssJoinable(b, wantHasPmk)) continue;
+        if (!bssJoinable(b, wantHasPmk, wantHasPass)) continue;
+        if (wantAkmHint == MTK_AKM_SAE && !(b.akm & MTK_AKM_SAE)) continue;
         int s = bssScore(b);
         if (bssidMatch) {
             if (best < 0 || s > bestScore) { best = i; bestScore = s; }
@@ -892,28 +1063,43 @@ int WTLWireless::coreScanSsid(const uint8_t *ssid, uint8_t ssidLen, uint8_t chan
     return 0;
 }
 
-int WTLWireless::coreJoin(const mtk_join_params *p) {
-    if (!p || p->version != MTK_USER_API_VERSION || p->ssid_len < 1 || p->ssid_len > 32) return -1;
-    if (p->key_type != MTK_KEY_NONE && p->key_type != MTK_KEY_PMK) return -1;
+int WTLWireless::coreJoinEx(const mtk_join_params_ex *p) {
+    if (!p || p->size < sizeof(mtk_join_params_ex) || p->ssid_len < 1 || p->ssid_len > 32) return -1;
+    if (p->key_type != MTK_KEY_NONE && p->key_type != MTK_KEY_PMK && p->key_type != MTK_KEY_PASSPHRASE) return -1;
+    if (p->key_type == MTK_KEY_PASSPHRASE && (p->pass_len < 1 || p->pass_len > 63)) return -1;
     if (fwDead || !timer) return -2;
     bool hasPmk = p->key_type == MTK_KEY_PMK;
+    bool hasPass = p->key_type == MTK_KEY_PASSPHRASE;
     bool bssidGiven = false;
     for (int i = 0; i < 6; i++) if (p->bssid[i]) bssidGiven = true;
-    // already associated to exactly that network (not the fallback), with the same key and BSSID if one was given
+    // already associated to exactly that network (not the fallback), with the same credentials and BSSID if given
     bool same = wantActive && !onFallback && joinState == 5 && tgtSsidLen == p->ssid_len &&
-                !memcmp(tgtSsid, p->ssid, p->ssid_len) && wantHasPmk == hasPmk &&
-                (!hasPmk || mtk_ct_equal(wantPmk, p->pmk, 32)) && (!bssidGiven || !memcmp(tgtBssid, p->bssid, 6));
+                !memcmp(tgtSsid, p->ssid, p->ssid_len) && wantHasPmk == hasPmk && wantHasPass == hasPass &&
+                wantAkmHint == p->akm_hint &&
+                (!hasPmk || mtk_ct_equal(wantPmk, p->pmk, 32)) &&
+                (!hasPass || (wantPassLen == p->pass_len && mtk_ct_equal(wantPass, p->pass, p->pass_len))) &&
+                (!bssidGiven || !memcmp(tgtBssid, p->bssid, 6));
     if (same) return 0;
     // a join turns the open fallback back on after a disconnect, unless the native front end owns the joins
     autoOpen = autoAllowed() && !(feMode == MTK_FE_NATIVE && !(feModeFlags & MTK_FE_KEEP_AUTOOPEN));
     wantActive = true;
     wantHasPmk = hasPmk;
+    wantHasPass = hasPass;
+    wantAkmHint = p->akm_hint;
     wantSsidLen = p->ssid_len;
     bzero(wantSsid, sizeof(wantSsid));
     memcpy(wantSsid, p->ssid, p->ssid_len);
     memcpy(wantBssid, p->bssid, 6);
     if (hasPmk) memcpy(wantPmk, p->pmk, 32);
     else mtk_zero(wantPmk, sizeof(wantPmk));
+    if (hasPass) {
+        mtk_zero(wantPass, sizeof(wantPass));
+        memcpy(wantPass, p->pass, p->pass_len);
+        wantPassLen = p->pass_len;
+    } else {
+        mtk_zero(wantPass, sizeof(wantPass));
+        wantPassLen = 0;
+    }
     wantMissingSince = 0;
     cmFails = 0;
     rejoinAt = ticks;
@@ -925,11 +1111,30 @@ int WTLWireless::coreJoin(const mtk_join_params *p) {
     return 0;
 }
 
+int WTLWireless::coreJoin(const mtk_join_params *p) {
+    if (!p || p->version != MTK_USER_API_VERSION) return -1;
+    mtk_join_params_ex ex;
+    bzero(&ex, sizeof(ex));
+    ex.size = sizeof(ex);
+    ex.ssid_len = p->ssid_len;
+    ex.key_type = p->key_type;
+    memcpy(ex.bssid, p->bssid, 6);
+    memcpy(ex.ssid, p->ssid, 32);
+    memcpy(ex.pmk, p->pmk, 32);
+    int rc = coreJoinEx(&ex);
+    mtk_zero(&ex, sizeof(ex));
+    return rc;
+}
+
 int WTLWireless::coreDisconnect() {
     disconnectPending = true;
     wantActive = false;
     wantHasPmk = false;
+    wantHasPass = false;
+    wantPassLen = 0;
+    wantAkmHint = 0;
     mtk_zero(wantPmk, sizeof(wantPmk));
+    mtk_zero(wantPass, sizeof(wantPass));
     autoOpen = false;
     cmKick = true;
     return 0;

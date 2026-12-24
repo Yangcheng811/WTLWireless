@@ -22,28 +22,49 @@ const uint8_t kSnap[6] = {0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00};
 
 void WTLWireless::secReset() {
     mtk_supp_clear(&supp);
+    mtk_sae_clear(&sae);
+    mtk_zero(saePmk, sizeof(saePmk));
+    mtk_zero(saeTxBody, sizeof(saeTxBody));
+    saeTxLen = 0;
     suppActive = false;
     ptkInstalled = false;
-    pendingTkSet = pendingGtkSet = false;
+    pendingTkSet = pendingGtkSet = pendingIgtkSet = igtkInstalled = false;
     mtk_zero(pendingTk, sizeof(pendingTk));
     mtk_zero(pendingGtk, sizeof(pendingGtk));
-    pendingGtkLen = pendingGtkId = 0;
+    mtk_zero(installedGtk, sizeof(installedGtk));
+    mtk_zero(pendingIgtk, sizeof(pendingIgtk));
+    mtk_zero(installedIgtk, sizeof(installedIgtk));
+    pendingGtkLen = pendingGtkId = installedGtkLen = pendingIgtkId = installedIgtkId = 0;
     eapolSlot = -1;
     eapolQHead = eapolQTail = 0;
 }
 
-// Associated to a WPA2-PSK network: arm the supplicant with the PMK, our RSN element (the one in the association
-// request) and the AP's (its beacon's, for the message 3 check). The EAPOL queue is left alone: message 1 may
-// already be waiting in it.
+// Associated to a WPA2/WPA3 RSN network: arm the supplicant with the PMK, our RSN (and RSNXE for SAE H2E) element
+// as sent in the association request, and the AP's RSN element (from its beacon, for the message 3 check).
+// The EAPOL queue is left alone: message 1 may already be waiting in it.
 void WTLWireless::secStart() {
-    mtk_supp_ops ops = {this, &WTLWireless::secSendEapol, &WTLWireless::secInstallPtk, &WTLWireless::secInstallGtk, &WTLWireless::secRandom};
+    mtk_supp_ops ops = {this, &WTLWireless::secSendEapol, &WTLWireless::secInstallPtk, &WTLWireless::secInstallGtk,
+                        &WTLWireless::secRandom, &WTLWireless::secInstallIgtk};
     uint8_t own[64];
-    size_t ownLen = mtk_rsn_ie_psk(own, tgtGroup);
-    mtk_supp_init(&supp, &ops, wantPmk, tgtBssid, mac, own, ownLen, tgtRsnIe, tgtRsnIeLen);
+    size_t ownLen = 0;
+    uint8_t akm = MTK_AKM_PSK;
+    if (tgtSae) {
+        ownLen = mtk_rsn_ie_sae(own, tgtGroup);
+        if (tgtH2e) ownLen += mtk_rsnxe_h2e(own + ownLen);
+        akm = MTK_AKM_SAE;
+    } else if (tgtPsk256) {
+        ownLen = mtk_rsn_ie_psk256(own, tgtGroup);
+        akm = MTK_AKM_PSK256;
+    } else {
+        ownLen = tgtUsePmf26 ? mtk_rsn_ie_psk_pmf(own, tgtGroup) : mtk_rsn_ie_psk(own, tgtGroup);
+    }
+    const uint8_t *pmkPtr = (tgtSae || (wantHasPass && !wantHasPmk)) ? saePmk : wantPmk;
+    mtk_supp_init_ex(&supp, &ops, pmkPtr, tgtBssid, mac, own, ownLen, tgtRsnIe, tgtRsnIeLen, akm);
     suppActive = true;
     ptkInstalled = false;
     portOpen = false;
-    pendingTkSet = pendingGtkSet = false;
+    pendingTkSet = pendingGtkSet = pendingIgtkSet = igtkInstalled = false;
+    installedGtkLen = 0;
     eapolSlot = -1;
 }
 
@@ -71,8 +92,17 @@ void WTLWireless::secService() {
         }
         EapolEvt &e = eapolQ[eapolQTail];
         eapolQTail = (uint8_t)((eapolQTail + 1) % 4);
+        uint8_t eVer = e.f[0], eType = e.f[1], eDesc = e.len >= 5 ? e.f[4] : 0;
+        uint16_t eInfo = e.len >= 7 ? (uint16_t)((uint16_t)e.f[5] << 8 | e.f[6]) : 0;
+        uint16_t eLen = e.len;
         int r = mtk_supp_rx(&supp, e.f, e.len);
         mtk_zero(e.f, e.len);
+        {
+            char ep[96];
+            snprintf(ep, sizeof(ep), "ver=%u type=%u desc=%u info=0x%04x len=%u rc=%d rx=%u",
+                     eVer, eType, eDesc, eInfo, eLen, r, rxEapol);
+            setProperty("MtkW2LastEapol", ep);
+        }
         if (r == MTK_SUPP_ERR_IE) {
             // the RSN element in message 3 is not the beacon's: a downgrade attempt or a misconfigured AP
             joinTeardown(17);                           // reason 17: information element differs
@@ -84,10 +114,10 @@ void WTLWireless::secService() {
         }
     }
     if (!suppActive) return;
-    if (pendingTkSet || pendingGtkSet) {
+    if (pendingTkSet || pendingGtkSet || pendingIgtkSet) {
         if (!secInstallService()) return;
     }
-    if (joinState == 4 && ptkInstalled && supp.state == MTK_SUPP_DONE && !pendingTkSet && !pendingGtkSet) joinUp();
+    if (joinState == 4 && ptkInstalled && supp.state == MTK_SUPP_DONE && !pendingTkSet && !pendingGtkSet && !pendingIgtkSet) joinUp();
 }
 
 // Install the pending keys once the last EAPOL frame we sent (message 4, or a protected message 4 on a PTK
@@ -118,6 +148,18 @@ bool WTLWireless::secInstallService() {
         int rg = staKey(false, pendingGtkId, pendingGtk, pendingGtkLen, true);
         setNum("MtkW2GtkInstall", (uint32_t)rg);
         gtkId = pendingGtkId;
+        if (!rg && pendingGtkLen == 16) {
+            memcpy(installedGtk, pendingGtk, 16);
+            installedGtkLen = 16;
+            if (igtkInstalled && !pendingIgtkSet) {              // GTK rotated: re-pair existing IGTK on BMC_WCID
+                memcpy(pendingIgtk, installedIgtk, 16);
+                pendingIgtkId = installedIgtkId;
+                pendingIgtkSet = true;
+            }
+        } else {
+            mtk_zero(installedGtk, sizeof(installedGtk));
+            installedGtkLen = 0;
+        }
         mtk_zero(pendingGtk, sizeof(pendingGtk));
         pendingGtkSet = false;
         if (rg) { secInstallFails++; joinFail(MTK_JOIN_KEY_INSTALL); return false; }
@@ -125,6 +167,22 @@ bool WTLWireless::secInstallService() {
         for (int i = 5; i >= 0; i--) rsc = rsc << 8 | pendingGtkRsc[i];
         for (int i = 8; i < 16; i++) rxPn[i] = rsc;
         secInstalls++;
+    }
+    if (pendingIgtkSet) {
+        int ri = 0;
+        if (installedGtkLen == 16) {
+            ri = staBipKey(gtkId, installedGtk, pendingIgtk, true);
+            setNum("MtkW2IgtkInstall", (uint32_t)ri);
+            if (!ri) {
+                memcpy(installedIgtk, pendingIgtk, 16);
+                installedIgtkId = pendingIgtkId;
+                igtkInstalled = true;
+                secInstalls++;
+            }
+        }
+        mtk_zero(pendingIgtk, sizeof(pendingIgtk));
+        pendingIgtkSet = false;
+        if (ri) { secInstallFails++; joinFail(MTK_JOIN_KEY_INSTALL); return false; }
     }
     return true;
 }
@@ -189,6 +247,15 @@ int WTLWireless::secInstallGtk(void *ctx, int keyid, const uint8_t *gtk, size_t 
     self->pendingGtkLen = (uint8_t)gtklen;
     self->pendingGtkId = (uint8_t)keyid;
     self->pendingGtkSet = true;
+    return 0;
+}
+
+int WTLWireless::secInstallIgtk(void *ctx, int keyid, const uint8_t *igtk, size_t igtklen, const uint8_t *) {
+    WTLWireless *self = static_cast<WTLWireless *>(ctx);
+    if (igtklen != 16 || (keyid != 4 && keyid != 5)) return -1;
+    memcpy(self->pendingIgtk, igtk, 16);
+    self->pendingIgtkId = (uint8_t)keyid;
+    self->pendingIgtkSet = true;
     return 0;
 }
 

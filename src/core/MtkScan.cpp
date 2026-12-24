@@ -454,21 +454,23 @@ void WTLWireless::bssNote(const uint8_t *frame, uint32_t len, const char *ssid, 
     b.seenGen = bssGen;
     b.seen++;
     b.flags &= (uint8_t)~(MTK_BSS_JOINABLE | MTK_BSS_CURRENT);
-    if (bssJoinable(b, false) || bssJoinable(b, true)) b.flags |= MTK_BSS_JOINABLE;
+    if (bssJoinable(b, false, false) || bssJoinable(b, true, true)) b.flags |= MTK_BSS_JOINABLE;
     if (joinState && !memcmp(b.bssid, tgtBssid, 6)) b.flags |= MTK_BSS_CURRENT;
 }
 
-// Security of a cached BSS from its RSN element (48), WPA vendor element (dd 00 50 f2 01) or Privacy bit
+// Security of a cached BSS from its RSN element (48), RSNXE (244), WPA vendor element (dd 00 50 f2 01) or Privacy bit
 void WTLWireless::bssParseSec(MtkBss &b) {
     b.sec = (b.cap & 0x10) ? MTK_SEC_WEP : MTK_SEC_OPEN;
     b.akm = b.pairwise = b.group = 0;
     b.rsnCaps = 0;
+    b.rsnxe = 0;
     b.flags &= (uint8_t)~(MTK_BSS_MFPC | MTK_BSS_MFPR);
+    bool gotRsn = false;
     const uint8_t *wpa = nullptr;
     size_t wpaLen = 0;
     for (const uint8_t *ie = b.ie, *end = b.ie + b.ieLen; ie + 2 <= end && ie + 2 + ie[1] <= end; ie += 2 + ie[1]) {
         mtk_rsn_info r;
-        if (ie[0] == 48) {
+        if (ie[0] == 48 && !gotRsn) {
             if (mtk_rsn_parse(ie, (size_t)(end - ie), &r) == 0) {
                 b.sec = MTK_SEC_RSN;
                 b.akm = r.akm;
@@ -477,14 +479,16 @@ void WTLWireless::bssParseSec(MtkBss &b) {
                 b.rsnCaps = r.caps;
                 if (r.caps & MTK_RSN_CAP_MFPC) b.flags |= MTK_BSS_MFPC;
                 if (r.caps & MTK_RSN_CAP_MFPR) b.flags |= MTK_BSS_MFPR;
-                return;                                              // RSN wins over a WPA1 element
+                gotRsn = true;                                       // keep scanning for RSNXE (Tag 244)
             }
+        } else if (ie[0] == 244 && ie[1] >= 1) {
+            b.rsnxe = ie[2];
         } else if (ie[0] == 0xdd && ie[1] >= 4 && ie[2] == 0x00 && ie[3] == 0x50 && ie[4] == 0xf2 && ie[5] == 0x01) {
             wpa = ie;
             wpaLen = (size_t)(end - ie);
         }
     }
-    if (wpa) {
+    if (!gotRsn && wpa) {
         mtk_rsn_info r;
         if (mtk_rsn_parse(wpa, wpaLen, &r) == 0) {
             b.sec = MTK_SEC_WPA1;
@@ -495,16 +499,18 @@ void WTLWireless::bssParseSec(MtkBss &b) {
     }
 }
 
-// What we can join: an open network without a key; with a PMK a WPA2 network that offers AKM PSK with pairwise
-// CCMP (EAPOL descriptor version 2) and a CCMP or TKIP group key, and does not require management frame protection
-bool WTLWireless::bssJoinable(const MtkBss &b, bool withKey) const {
+// What we can join: open without credentials; with a PMK or passphrase, WPA2-PSK (CCMP, no MFPR), WPA2-PSK-SHA256,
+// or with a passphrase, WPA3-SAE (CCMP, PMF capable/required).
+bool WTLWireless::bssJoinable(const MtkBss &b, bool withKey, bool withPass) const {
     if (!b.ssidLen) return false;
-    if (!withKey) return b.sec == MTK_SEC_OPEN;
+    if (!withKey && !withPass) return b.sec == MTK_SEC_OPEN;
     if (b.sec != MTK_SEC_RSN) return false;
-    if (!(b.akm & MTK_AKM_PSK) || !(b.pairwise & MTK_CIPHER_CCMP)) return false;
+    if (!(b.pairwise & MTK_CIPHER_CCMP)) return false;
     if (b.group != 4 && b.group != 2) return false;
-    if (b.flags & MTK_BSS_MFPR) return false;
-    return true;
+    if (withPass && (b.akm & MTK_AKM_SAE)) return true;
+    if ((withKey || withPass) && (b.akm & MTK_AKM_PSK256)) return true;
+    if ((withKey || withPass) && (b.akm & MTK_AKM_PSK) && !(b.flags & MTK_BSS_MFPR)) return true;
+    return false;
 }
 
 // Higher is better: signal, 5 GHz preferred, fresh beats stale, something we can join preferred

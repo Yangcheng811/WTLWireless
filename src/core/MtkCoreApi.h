@@ -244,6 +244,21 @@ struct mtk_chip_info {
     uint8_t _pad[2];
 };
 
+// Extended join parameters (ops v6): supports raw UTF-8 passphrases for WPA3-SAE (and WPA2-PSK/SHA256-PSK).
+enum { MTK_KEY_PASSPHRASE = 2 };
+
+struct mtk_join_params_ex {
+    uint32_t size;              // sizeof(struct mtk_join_params_ex)
+    uint8_t  ssid_len;          // 1..32
+    uint8_t  key_type;          // MTK_KEY_NONE, MTK_KEY_PMK, or MTK_KEY_PASSPHRASE
+    uint8_t  akm_hint;          // 0 = auto, or MTK_AKM_PSK / MTK_AKM_PSK256 / MTK_AKM_SAE
+    uint8_t  pass_len;          // 1..63 when key_type == MTK_KEY_PASSPHRASE
+    uint8_t  bssid[6];          // all zero = best BSS with this SSID
+    uint8_t  ssid[32];
+    uint8_t  pmk[32];           // when key_type == MTK_KEY_PMK
+    uint8_t  pass[64];          // raw UTF-8 passphrase when key_type == MTK_KEY_PASSPHRASE
+};
+
 struct mtk_core_ops_v6 {
     struct mtk_core_ops_v5 v5;
     // Fill *out up to out->size bytes. Any thread: constant after start. 0 on success.
@@ -257,6 +272,8 @@ struct mtk_core_ops_v6 {
     // Start a scan with an optional directed probe SSID and optional single channel (for hidden APs / iPhone Instant Hotspot).
     // ssid_len == 0 && channel == 0 behaves identically to v2.scan(core).
     int (*scan_ssid)(void *core, const uint8_t *ssid, uint8_t ssid_len, uint8_t channel);
+    // Join with open, PMK, or raw passphrase (WPA3-SAE H2E/H&P + PMF, WPA2-PSK, WPA2-PSK-SHA256). Gate held.
+    int (*join_ex)(void *core, const struct mtk_join_params_ex *p);
     // Scan results keep get_bss: the core scans 2.4 and 5 GHz only, so mtk_bss_info.channel is still unambiguous.
     // A band there comes with the 6 GHz scan.
 };

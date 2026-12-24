@@ -163,6 +163,7 @@ private:
     void postLinkStatus(const uint8_t bssid[6], bool up, uint32_t reason);
     bool currentBss(uint8_t bssid[6]);       // copies the associated BSS into curBss; false when not associated / not cached
     static IOReturn gatedJoin(OSObject *owner, void *params, void *rc, void *, void *);
+    static IOReturn gatedJoinEx(OSObject *owner, void *params, void *rc, void *, void *);
     static IOReturn gatedDisconnect(OSObject *owner, void *, void *, void *, void *);
     static IOReturn gatedStatus(OSObject *owner, void *, void *, void *, void *);
     static IOReturn gatedFindBss(OSObject *owner, void *bssid, void *found, void *, void *);
