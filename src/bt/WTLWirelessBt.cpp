@@ -70,10 +70,12 @@
 #include <IOKit/usb/IOUSBHostInterface.h>
 #include <IOKit/usb/IOUSBHostPipe.h>
 #include <libkern/OSAtomic.h>
+#include <pexpert/pexpert.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <stdarg.h>
 #include <string.h>
+#include "MtkBtAltMac.hpp"
 
 extern "C" {
 extern const unsigned int mtk_bt_fw_len;
@@ -123,7 +125,11 @@ constexpr uint32_t kMaxResetsPerBoot = 2;       // the same, across every WTLWir
 // bus, it re-enumerates, a fresh WTLWirelessBt starts and would reset it again: a loop that kept the whole USB controller
 // busy on issue #1 (keyboard and mouse frozen 3-5 s, working 1 s, over and over). The per-boot budget ends that.
 static volatile SInt32 gResetsThisBoot = 0;
+// First factory BD_ADDR observed this boot so re-enumeration / warm-path probes stay idempotent
+static bool gOrigBdAddrValid = false;
+static uint8_t gOrigBdAddr[6] = {};
 constexpr uint32_t kCmdBufSize = 512, kEvBufSize = 64, kIntrBufSize = 1024;
+constexpr uint32_t kHciCmdTimeoutMs = 1500;
 
 inline uint32_t le32(const uint8_t *p) {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
@@ -157,9 +163,13 @@ private:
     volatile bool offPath = false;     // the FUNC_CTRL 0 session runs although stopping is set
     bool chipSeen = false, offDone = false;
     volatile uint32_t intrPackets = 0;
-    // last HCI Command Complete seen on the interrupt endpoint (for the warm-reboot HCI probe)
+    // last HCI Command Complete seen on the interrupt endpoint (for warm-reboot HCI probe & RAM-only BD_ADDR setup)
     volatile uint16_t lastCcOpcode = 0;
     volatile uint8_t lastCcStatus = 0xFF;
+    volatile uint16_t ccWantOpcode = 0;
+    volatile bool ccReady = false;
+    volatile uint32_t ccLen = 0;
+    uint8_t ccBuf[kEvBufSize] = {0};
     uint8_t intrAddr = 0, bulkIn = 0, bulkOut = 0;
     char log[1536] = {0};
     size_t loglen = 0;
@@ -187,7 +197,10 @@ private:
     bool slpProtBypass(const char *when);
     int wmt(uint8_t op, uint8_t flag, const uint8_t *data, uint16_t dlen, uint8_t *evOut, uint32_t evOutLen);
     int download();
+    bool hciCmdSync(uint16_t opcode, const uint8_t *params, uint8_t plen, uint8_t *evOut, uint32_t evCap,
+                    uint32_t *evLenOut, uint32_t timeoutMs);
     bool hciAlive();
+    void applyAltBdAddr(bool warmPath);
     bool subsysReset();
     int funcOn();
     void resyncEndpoints();
@@ -451,25 +464,153 @@ int WTLWirelessBt::download() {
     return DL_OK;
 }
 
+// Synchronous standard/vendor HCI command over control OUT + Command Complete (0x0E) capture on interrupt IN.
+bool WTLWirelessBt::hciCmdSync(uint16_t opcode, const uint8_t *params, uint8_t plen, uint8_t *evOut, uint32_t evCap,
+                               uint32_t *evLenOut, uint32_t timeoutMs) {
+    if (!intrPipe || (uint32_t)plen + 3u > kCmdBufSize)
+        return false;
+    ccWantOpcode = 0;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    ccReady = false;
+    ccLen = 0;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    ccWantOpcode = opcode;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+
+    cmd[0] = (uint8_t)(opcode & 0xFFu);
+    cmd[1] = (uint8_t)(opcode >> 8);
+    cmd[2] = plen;
+    if (plen && params)
+        memcpy(cmd + 3, params, plen);
+    if (ctrl(0x20, 0x00, 0, 0, cmd, (uint16_t)(3u + plen), nullptr) != kIOReturnSuccess) {
+        ccWantOpcode = 0;
+        return false;
+    }
+    uint64_t deadline = nowMs() + timeoutMs;
+    while (!stopping && nowMs() < deadline) {
+        if (ccReady) {
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            uint32_t n = ccLen;
+            if (evOut && evCap) {
+                uint32_t c = n < evCap ? n : evCap;
+                memcpy(evOut, ccBuf, c);
+            }
+            if (evLenOut)
+                *evLenOut = n;
+            ccWantOpcode = 0;
+            return true;
+        }
+        IOSleep(5);
+    }
+    ccWantOpcode = 0;
+    return false;
+}
+
 // Warm-reboot probe: HCI_Read_Local_Version_Information (0x1001). A running firmware answers with a Command
 // Complete event on the interrupt endpoint, which intrDone records.
 bool WTLWirelessBt::hciAlive() {
-    if (!intrPipe)
+    uint8_t resp[kEvBufSize] = {0};
+    uint32_t rlen = 0;
+    uint8_t status = 0xFF;
+    if (!hciCmdSync(0x1001u, nullptr, 0, resp, sizeof(resp), &rlen, 1000))
         return false;
-    lastCcOpcode = 0;
-    lastCcStatus = 0xFF;
-    cmd[0] = 0x01;
-    cmd[1] = 0x10;
-    cmd[2] = 0;
-    if (ctrl(0x20, 0x00, 0, 0, cmd, 3, nullptr) != kIOReturnSuccess)
-        return false;
-    uint64_t deadline = nowMs() + 1000;
-    while (!stopping && nowMs() < deadline) {
-        if (lastCcOpcode == 0x1001)
-            return lastCcStatus == 0;
-        IOSleep(10);
+    return mtkBtParseCmdCompleteStatus(resp, rlen, 0x1001u, &status);
+}
+
+// Optional RAM-only BD_ADDR offset for dual-boot isolation (e.g. AirPods MagicPairing LinkKey rotation).
+// Controlled by boot-args: `-mtkbtaltmac` (default +1 on LAP LSB) or `mtkbtaltmac=<1..255>` (0 disables).
+// Uses MediaTek vendor HCI 0xFC1A (Linux btmtk_set_bdaddr): volatile RAM only, never writes eFuse/OTP/NVRAM.
+// Best-effort: any failure is logged to MtkBtAltAddrStatus without blocking normal Bluetooth bring-up.
+void WTLWirelessBt::applyAltBdAddr(bool warmPath) {
+    int32_t flagDummy = 0, explicitVal = 0;
+    bool hasFlag = PE_parse_boot_argn("-mtkbtaltmac", &flagDummy, sizeof(flagDummy));
+    bool hasVal = PE_parse_boot_argn("mtkbtaltmac", &explicitVal, sizeof(explicitVal));
+    uint8_t delta = mtkBtResolveAltMacDelta(hasFlag, hasVal, explicitVal);
+    if (delta == 0u) {
+        setProperty("MtkBtAltAddrStatus", "disabled");
+        return;
     }
-    return false;
+    step("alt bdaddr");
+    setProperty("MtkBtAltAddrDelta", (uint32_t)delta, 32);
+
+    uint8_t resp[kEvBufSize] = {0};
+    uint32_t rlen = 0;
+    uint8_t cur[6] = {}, status = 0xFF;
+    bool readOk = false;
+    for (int attempt = 0; attempt < 2 && !stopping; attempt++) {
+        if (hciCmdSync(kMtkHciOpReadBdAddr, nullptr, 0, resp, sizeof(resp), &rlen, kHciCmdTimeoutMs) &&
+            mtkBtParseReadBdAddrResp(resp, rlen, &status, cur)) {
+            readOk = true;
+            break;
+        }
+        if (attempt == 0)
+            IOSleep(50);
+    }
+    if (!readOk) {
+        fail("alt bdaddr: Read_BD_ADDR failed (rlen=%u st=0x%02x)", rlen, status);
+        setProperty("MtkBtAltAddrStatus", "read failed");
+        return;
+    }
+
+    uint8_t orig[6] = {}, target[6] = {};
+    MtkBtAltMacAction act = mtkBtDecideAltMac(cur, gOrigBdAddrValid, gOrigBdAddr, delta, orig, target);
+    char origStr[18] = {0}, targetStr[18] = {0};
+    mtkBtFormatBdAddr(orig, origStr);
+    mtkBtFormatBdAddr(target, targetStr);
+    setProperty("MtkBtOrigAddr", origStr);
+
+    if (act == MTK_BT_ALTMAC_ALREADY) {
+        setProperty("MtkBtAltAddr", targetStr);
+        setProperty("MtkBtAltAddrStatus", "already applied");
+        say("bdaddr already offset %s -> %s (warm=%u)", origStr, targetStr, warmPath ? 1u : 0u);
+        return;
+    }
+    if (act != MTK_BT_ALTMAC_APPLY) {
+        fail("alt bdaddr: invalid address %s", origStr);
+        setProperty("MtkBtAltAddrStatus", "invalid addr");
+        return;
+    }
+    if (!gOrigBdAddrValid) {
+        memcpy(gOrigBdAddr, orig, 6);
+        gOrigBdAddrValid = true;
+    }
+
+    rlen = 0;
+    status = 0xFF;
+    if (!hciCmdSync(kMtkHciOpSetBdAddr, target, 6, resp, sizeof(resp), &rlen, kHciCmdTimeoutMs)) {
+        fail("alt bdaddr: 0xFC1A timeout (want %s)", targetStr);
+        setProperty("MtkBtAltAddrStatus", "set timeout");
+        return;
+    }
+    bool setOk = mtkBtParseCmdCompleteStatus(resp, rlen, kMtkHciOpSetBdAddr, &status);
+    setProperty("MtkBtAltAddrSetStatus", (uint32_t)status, 32);
+    if (!setOk) {
+        fail("alt bdaddr: 0xFC1A rejected (status 0x%02x)", status);
+        setProperty("MtkBtAltAddrStatus", "set rejected");
+        return;
+    }
+
+    uint8_t verify[6] = {};
+    rlen = 0;
+    status = 0xFF;
+    if (!hciCmdSync(kMtkHciOpReadBdAddr, nullptr, 0, resp, sizeof(resp), &rlen, kHciCmdTimeoutMs) ||
+        !mtkBtParseReadBdAddrResp(resp, rlen, &status, verify)) {
+        fail("alt bdaddr: verify Read_BD_ADDR failed (rlen=%u st=0x%02x)", rlen, status);
+        setProperty("MtkBtAltAddrStatus", "verify read failed");
+        return;
+    }
+    char verifyStr[18] = {0};
+    mtkBtFormatBdAddr(verify, verifyStr);
+    if (memcmp(verify, target, 6) != 0) {
+        setProperty("MtkBtAltAddrReadback", verifyStr);
+        setProperty("MtkBtAltAddrStatus", "verify mismatch");
+        fail("alt bdaddr: verify mismatch want %s got %s", targetStr, verifyStr);
+        return;
+    }
+
+    setProperty("MtkBtAltAddr", verifyStr);
+    setProperty("MtkBtAltAddrStatus", "ok");
+    say("bdaddr %s -> %s (RAM only, +%u)", origStr, verifyStr, (unsigned)delta);
 }
 
 // btmtk_usb_subsys_reset, dev_id 0x7925 branch, step for step (each uhw read / write in the same order):
@@ -541,10 +682,18 @@ void WTLWirelessBt::intrDone(void *owner, void *, IOReturn status, uint32_t byte
     if (status == kIOReturnSuccess && me->intrBuf) {
         me->intrPackets = me->intrPackets + 1;
         const uint8_t *b = static_cast<const uint8_t *>(me->intrBuf->getBytesNoCopy());
-        // HCI Command Complete: 0x0E, plen, num_cmds, opcode (le16), status
-        if (b && bytes >= 6 && b[0] == 0x0E) {
+        // HCI Command Complete: 0x0E, plen, num_cmds, opcode (le16), status [, return params...]
+        if (b && bytes >= 6 && b[0] == kMtkHciEvCmdComplete) {
+            uint16_t op = le16(b + 3);
             me->lastCcStatus = b[5];
-            me->lastCcOpcode = le16(b + 3);
+            me->lastCcOpcode = op;
+            if (me->ccWantOpcode == op && !me->ccReady) {
+                uint32_t c = bytes < kEvBufSize ? bytes : kEvBufSize;
+                memcpy(me->ccBuf, b, c);
+                me->ccLen = c;
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                me->ccReady = true;
+            }
         }
     }
     me->intrBusy = false;
@@ -677,8 +826,10 @@ bool WTLWirelessBt::setup() {
         setProperty("MtkBtSectionsSkipped", sectionsSkipped, 32);
         if (d == DL_OK) {
             int f = funcOn();
-            if (f >= 0)
+            if (f >= 0) {
+                applyAltBdAddr(false);
                 return true;
+            }
             // FUNC_CTRL got no event after a pass that reused sections left over from the previous boot: the
             // chip holds a mix of old and new firmware and never starts it (issue #1, B850 desktop, 0.2.2).
             // Treat it like a half-loaded chip: reset the subsystem and download everything again.
@@ -694,6 +845,7 @@ bool WTLWirelessBt::setup() {
             if (hciAlive()) {
                 setProperty("MtkBtWarmPath", "firmware already running (HCI answers)");
                 say("no WMT event but HCI answers: firmware already running, left as is");
+                applyAltBdAddr(true);
                 return true;
             }
         }
