@@ -238,7 +238,8 @@ int WTLWireless::opAwdlTxData(void *core, const uint8_t *frame, uint32_t len, ui
                         : self->awdlCfg.master_ch;
     uint8_t wantCh = validAwdlChannel(channel) ? channel : defCh;
     uint8_t curCh = (self->awdlMccState == 2) ? 149 : (self->awdlRocActive ? self->awdlRocCh : (self->linkUp ? self->tgtCh : 0));
-    if (curCh && !self->awdlSnifferOn && (self->awdlMccState == 2 || !self->awdlRocActive || self->awdlRocTxDone) &&
+    if (mtkAwdlFastPathAllowed(isUnicast, self->awdlMccState) && curCh && !self->awdlSnifferOn &&
+        (self->awdlMccState == 2 || !self->awdlRocActive || self->awdlRocTxDone) &&
         (wantCh == 0 || curCh == wantCh || self->awdlMccState == 2)) {
         if (self->awdlTxRaw(frame, len, false)) return MTK_TX_OK;
     }
@@ -520,7 +521,8 @@ void WTLWireless::awdlResetAfterReload() {
     awdlRocActive = false;
     awdlRocJustGranted = false;
     awdlRocTxDone = false;
-    awdlMcastRetryPending = false;
+    awdlRocDeferCounted = false;
+    awdlMcastRetry.clear();
     awdlFilterRelaxed = false;
     awdlTxHead = awdlTxTail = 0;
     awdlActReady = false;
@@ -1340,9 +1342,10 @@ void WTLWireless::awdlRocAbort() {
     awdlRocActive = false;
     awdlRocJustGranted = false;
     awdlRocTxDone = false;
+    awdlRocDeferCounted = false;
     awdlSniffPending = false;
     awdlSniffOffAt = 0;
-    awdlMcastRetryPending = false;
+    awdlMcastRetry.clear();
     bool da = (awdlTxTail != awdlTxHead) || (awdlLastTxDataTick && (int32_t)(ticks - awdlLastTxDataTick) < 2500);
     uint64_t nowUs = awdlCoreNowUs();
     bool peerFresh = awdlPeerSchedValid && nowUs >= awdlPeerHeardUs && (nowUs - awdlPeerHeardUs) < 3000000ULL;
@@ -1383,6 +1386,54 @@ bool WTLWireless::awdlTxRaw(const uint8_t *f, uint32_t flen, bool isAction) {
         if (usePeerWcid) awdlTxUniCount++;
     }
     return true;
+}
+
+bool WTLWireless::awdlTxQHasSendable(int32_t remMs, uint8_t curCh) const {
+    uint32_t idx = awdlTxTail;
+    while (idx != awdlTxHead) {
+        const AwdlTxPkt &pkt = awdlTxQ[idx];
+        if (!mtkAwdlIsMcastFrame(pkt.buf, pkt.len) ||
+            mtkAwdlMcastCanTxInRoc(remMs, pkt.ch, curCh, awdlPeerSchedValid)) {
+            return true;
+        }
+        idx = (idx + 1) % kAwdlTxQ;
+    }
+    return false;
+}
+
+uint32_t WTLWireless::awdlDrainTxQ(uint32_t budget, int32_t remMs, uint8_t curCh, bool inRoc) {
+    uint32_t queued = (awdlTxHead + kAwdlTxQ - awdlTxTail) % kAwdlTxQ;
+    uint32_t scan = queued < budget ? queued : budget;
+    uint32_t sent = 0;
+    bool deferredAny = false;
+    while (scan-- && awdlTxTail != awdlTxHead) {
+        AwdlTxPkt &pkt = awdlTxQ[awdlTxTail];
+        bool isMcast = mtkAwdlIsMcastFrame(pkt.buf, pkt.len);
+        if (inRoc && isMcast && !mtkAwdlMcastCanTxInRoc(remMs, pkt.ch, curCh, awdlPeerSchedValid)) {
+            deferredAny = true;
+            uint32_t curQueued = (awdlTxHead + kAwdlTxQ - awdlTxTail) % kAwdlTxQ;
+            if (curQueued <= 1u) break;
+            uint32_t nextHead = (awdlTxHead + 1u) % kAwdlTxQ;
+            if (nextHead != awdlTxTail) {
+                awdlTxQ[awdlTxHead] = pkt;
+                awdlTxHead = nextHead;
+                awdlTxTail = (awdlTxTail + 1u) % kAwdlTxQ;
+                continue;
+            }
+        }
+        if (!awdlTxRaw(pkt.buf, pkt.len, false)) break;
+        if (isMcast) {
+            awdlMcastTxCount++;
+            awdlMcastRetry.arm(pkt.buf, pkt.len, curCh, ticks);
+        }
+        awdlTxTail = (awdlTxTail + 1u) % kAwdlTxQ;
+        sent++;
+    }
+    if (deferredAny && !awdlRocDeferCounted) {
+        awdlRocDeferCounted = true;
+        awdlMcastDeferCount++;
+    }
+    return sent;
 }
 
 void WTLWireless::awdlService() {
@@ -1498,12 +1549,14 @@ void WTLWireless::awdlService() {
     // with UNI_SNIFFER == 0, retransmit multicast (mDNS) once 12 ms later inside the same AW, then arm
     // UNI_SNIFFER = 1 after TX finishes so we catch peer PSF/MIF frames without aborting our TX!
     if (awdlRocActive) {
+        int32_t remMs = (int32_t)(awdlRocEndAt - ticks);
         if (awdlRocJustGranted) {
             awdlRocJustGranted = false;
             awdlRocTxDone = false;
+            awdlRocDeferCounted = false;
             awdlSniffPending = false;
             awdlSniffOffAt = 0;
-            awdlMcastRetryPending = false;
+            awdlMcastRetry.clear();
             if (awdlSnifferOn) awdlSetSniffer(false);
             if (mmio && chipConfirmed) {
                 rmw(rmacBase(0), 1u << 18, 1u << 1); // DROP_OTHER_UC=0, DROP_FCSFAIL=1
@@ -1534,19 +1587,7 @@ void WTLWireless::awdlService() {
                 (awdlTxBaState == 0 || (awdlTxBaState == 1 && (int32_t)(ticks - awdlTxBaNextTick) >= 0))) {
                 awdlTxBaRequest();
             }
-            uint32_t budget = 128;
-            while (budget-- && awdlTxTail != awdlTxHead) {
-                AwdlTxPkt &pkt = awdlTxQ[awdlTxTail];
-                if (!awdlTxRaw(pkt.buf, pkt.len, false)) break;
-                if ((pkt.buf[4] & 1) && pkt.len <= sizeof(awdlMcastRetryBuf)) {
-                    memcpy(awdlMcastRetryBuf, pkt.buf, pkt.len);
-                    awdlMcastRetryLen = pkt.len;
-                    awdlMcastRetryPending = true;
-                    awdlMcastRetryAt = ticks + 12;
-                }
-                awdlTxTail = (awdlTxTail + 1) % kAwdlTxQ;
-                sentAny = true;
-            }
+            if (awdlDrainTxQ(128, remMs, awdlRocCh, true) > 0) sentAny = true;
             // During active transfers, NEVER thrash UNI_SNIFFER on every window!
             // Pulse sniffer for 25 ms only once every 16 active ROC windows (~6 s) to refresh peer sync.
             bool wantSniff = !dataActive || ((awdlDataWinIdx++ % 16) == 0);
@@ -1554,7 +1595,7 @@ void WTLWireless::awdlService() {
                 if (sentAny) {
                     // Wait for over-the-air TX (+ optional 12 ms multicast retry) before arming sniffer
                     awdlSniffPending = true;
-                    awdlSniffArmAt = ticks + (awdlMcastRetryPending ? 22 : 10);
+                    awdlSniffArmAt = ticks + (awdlMcastRetry.hasPending() ? 22u : 10u);
                 } else {
                     awdlSetSniffer(true);
                     awdlSniffOffAt = dataActive ? (ticks + 25) : 0;
@@ -1574,34 +1615,58 @@ void WTLWireless::awdlService() {
                 awdlRfcrVal = rr(rmacBase(0));
             }
         }
-        if (awdlMcastRetryPending && (int32_t)(ticks - awdlMcastRetryAt) >= 0) {
-            awdlMcastRetryPending = false;
+        if (awdlMcastRetry.hasDue(ticks)) {
             if (awdlSnifferOn) awdlSetSniffer(false);
-            if (awdlMcastRetryLen >= 40) awdlTxRaw(awdlMcastRetryBuf, awdlMcastRetryLen, false);
+            int idx;
+            while ((idx = awdlMcastRetry.findDue(ticks)) >= 0) {
+                const MtkAwdlMcastRetrySlot &slot = awdlMcastRetry.slots[idx];
+                if (!awdlTxRaw(slot.buf, slot.len, false)) break;
+                awdlMcastRetry.consume(idx);
+                awdlMcastRetryCount++;
+            }
+            if (!dataActive && !awdlMcastRetry.hasPending() && !awdlSniffPending) {
+                awdlSniffPending = true;
+                awdlSniffArmAt = ticks + 8u;
+            }
         }
-        if (awdlTxTail != awdlTxHead) {
+        if (awdlTxTail != awdlTxHead && awdlTxQHasSendable(remMs, awdlRocCh)) {
             awdlSniffPending = false;
             awdlSniffOffAt = 0;
             if (awdlSnifferOn) awdlSetSniffer(false);
-            uint32_t budget = 128;
-            while (budget-- && awdlTxTail != awdlTxHead) {
-                AwdlTxPkt &pkt = awdlTxQ[awdlTxTail];
-                if (!awdlTxRaw(pkt.buf, pkt.len, false)) break;
-                awdlTxTail = (awdlTxTail + 1) % kAwdlTxQ;
+            if (awdlDrainTxQ(128, remMs, awdlRocCh, true) > 0 && awdlMcastRetry.hasPending() && !dataActive) {
+                awdlSniffPending = true;
+                awdlSniffArmAt = ticks + 22u;
             }
-        } else if (awdlSniffPending && (int32_t)(ticks - awdlSniffArmAt) >= 0) {
-            awdlSniffPending = false;
-            awdlSetSniffer(true);
-            awdlSniffOffAt = dataActive ? (ticks + 25) : 0;
-            if (mmio && chipConfirmed) {
-                rmw(rmacBase(0), 1u << 18, 1u << 1);
-                awdlRfcrVal = rr(rmacBase(0));
+        } else {
+            if (awdlTxTail != awdlTxHead && !awdlRocDeferCounted) {
+                awdlRocDeferCounted = true;
+                awdlMcastDeferCount++;
+            }
+            if (awdlSniffPending && (int32_t)(ticks - awdlSniffArmAt) >= 0) {
+                awdlSniffPending = false;
+                awdlSetSniffer(true);
+                awdlSniffOffAt = dataActive ? (ticks + 25) : 0;
+                if (mmio && chipConfirmed) {
+                    rmw(rmacBase(0), 1u << 18, 1u << 1);
+                    awdlRfcrVal = rr(rmacBase(0));
+                }
             }
         }
         return;
     }
 
     if (awdlRocPending) return;
+    // Service due home-channel multicast retries (e.g. when STA is associated on ch 149) before ROC throttle!
+    if (linkUp && awdlMcastRetry.hasPending()) {
+        awdlMcastRetry.clearChannelMismatch(tgtCh);
+        int idx;
+        while ((idx = awdlMcastRetry.findDue(ticks)) >= 0) {
+            const MtkAwdlMcastRetrySlot &slot = awdlMcastRetry.slots[idx];
+            if (!awdlTxRaw(slot.buf, slot.len, false)) break;
+            awdlMcastRetry.consume(idx);
+            awdlMcastRetryCount++;
+        }
+    }
     if ((int32_t)(ticks - awdlRocNextAt) < 0) return;
 
     // Peer-slot-aligned ROC scheduling: wake up 6 ms before the peer's exact active EAW slot
@@ -1630,11 +1695,13 @@ void WTLWireless::awdlService() {
             uint8_t ch = awdlPeerSlots[(curEaw + off) & 15u];
             if (!validAwdlChannel(ch)) continue;
             if (needData && peerHas5g && ch <= 14) continue;
-            if (off == 0 && (intoUs > (awdlPeerEawUs * 2ULL) / 3ULL || minLeadUs > 0)) continue;
+            bool onHomeCh = linkUp && tgtCh == ch;
+            int64_t effMinLeadUs = onHomeCh ? 0LL : minLeadUs;
+            if (off == 0 && (intoUs > (awdlPeerEawUs * 2ULL) / 3ULL || effMinLeadUs > 0)) continue;
 
             uint64_t slotStartUs = (nowUs - intoUs) + (uint64_t)off * awdlPeerEawUs;
             int64_t untilStartUs = (off == 0) ? 0 : ((int64_t)slotStartUs - (int64_t)nowUs);
-            if (untilStartUs < minLeadUs) continue;
+            if (untilStartUs < effMinLeadUs) continue;
             if (untilStartUs > leadUs + 8000LL) {
                 // Stay on home AP until we are leadMs before the peer's active slot!
                 return;
@@ -1648,14 +1715,11 @@ void WTLWireless::awdlService() {
             if (dwellMs < 75u) dwellMs = 75u;
             if (dwellMs > maxDwell) dwellMs = maxDwell;
 
-            if (linkUp && tgtCh == ch) {
+            if (onHomeCh) {
+                // Already on peer's channel: wait until peer's EAW slot actually starts (0 ms lead time)!
+                if (untilStartUs > 0) return;
                 if (awdlActReady && awdlActLen >= 40 && awdlTxRaw(awdlActBuf, awdlActLen, true)) awdlActReady = false;
-                uint32_t budget = 32;
-                while (budget-- && awdlTxTail != awdlTxHead) {
-                    AwdlTxPkt &pkt = awdlTxQ[awdlTxTail];
-                    if (!awdlTxRaw(pkt.buf, pkt.len, false)) break;
-                    awdlTxTail = (awdlTxTail + 1) % kAwdlTxQ;
-                }
+                awdlDrainTxQ(32, 65, ch, false);
                 awdlRocNextAt = ticks + 50;
                 return;
             }
@@ -1693,12 +1757,7 @@ void WTLWireless::awdlService() {
     // If our associated Wi-Fi home channel IS the wanted AWDL channel, transmit directly without off-channel ROC.
     if (linkUp && tgtCh == nextCh) {
         if (awdlActReady && awdlActLen >= 40 && awdlTxRaw(awdlActBuf, awdlActLen, true)) awdlActReady = false;
-        uint32_t budget = 8;
-        while (budget-- && awdlTxTail != awdlTxHead) {
-            AwdlTxPkt &pkt = awdlTxQ[awdlTxTail];
-            if (!awdlTxRaw(pkt.buf, pkt.len, false)) break;
-            awdlTxTail = (awdlTxTail + 1) % kAwdlTxQ;
-        }
+        awdlDrainTxQ(8, 65, nextCh, false);
         awdlRocNextAt = ticks + 80;
         return;
     }
@@ -1766,6 +1825,11 @@ void WTLWireless::publishAwdl() {
                  awdlRxBaSessions, awdlRxBaTidMask, awdlRxBaLastRc, awdlRxBaBars, awdlRxBaDups, awdlRxBaTimeouts,
                  awdlTxBaSessions, awdlTxBaState, awdlTxBaStatus, awdlTxBaLastRc, awdlTxBaWin);
         setProperty("MtkAwdlBa", ba);
+    }
+    if (awdlMcastTxCount || awdlMcastRetryCount || awdlMcastDeferCount) {
+        char mc[96];
+        snprintf(mc, sizeof(mc), "tx %u retry %u defer %u", awdlMcastTxCount, awdlMcastRetryCount, awdlMcastDeferCount);
+        setProperty("MtkAwdlMcast", mc);
     }
     if (awdlRxBssidHits) {
         char pr[96];

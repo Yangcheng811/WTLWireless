@@ -29,6 +29,7 @@
 #include "MtkDma.hpp"
 #include "MtkChip.h"
 #include "MtkRxDrop.h"
+#include "MtkAwdlMcast.hpp"
 #include "MtkCoreApi.h"
 #include "MtkSupp.h"
 #include "MtkSae.h"
@@ -304,6 +305,8 @@ private:
     int awdlRocAcquire(uint8_t ch, uint32_t durMs);
     void awdlRocAbort();
     bool awdlTxRaw(const uint8_t *f, uint32_t flen, bool isAction);
+    bool awdlTxQHasSendable(int32_t remMs, uint8_t curCh) const;
+    uint32_t awdlDrainTxQ(uint32_t budget, int32_t remMs, uint8_t curCh, bool inRoc);
     void awdlService();
     void publishAwdl();
     void addbaDecline(const uint8_t *f, uint32_t flen);
@@ -569,13 +572,11 @@ private:
     uint64_t awdlPeerEndUs = 0, awdlPeerEawUs = 65536ULL, awdlPeerHeardUs = 0;
     uint8_t awdlPeerSlots[16] = {};
     uint64_t awdlPeerTxReadyUs = 0;
-    bool awdlRocTxDone = false;
+    bool awdlRocTxDone = false, awdlRocDeferCounted = false;
     uint32_t awdlAlignHits = 0, awdlSniffCycle = 0;
-    // 1-shot multicast retry inside the same peer AW so mDNS queries never miss
-    bool awdlMcastRetryPending = false;
-    uint32_t awdlMcastRetryAt = 0;
-    uint16_t awdlMcastRetryLen = 0;
-    uint8_t awdlMcastRetryBuf[1600] = {};
+    // Multi-slot multicast retry (+12 ms inside peer EAW) so mDNS queries/Bonjour responses never miss
+    MtkAwdlMcastRetryRing awdlMcastRetry = {};
+    uint32_t awdlMcastTxCount = 0, awdlMcastRetryCount = 0, awdlMcastDeferCount = 0;
     // Latest AWDL Action frame queued by native for TX on next AWDL window
     uint8_t awdlActBuf[1536] = {};
     uint32_t awdlActLen = 0;
