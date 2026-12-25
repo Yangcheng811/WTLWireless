@@ -81,12 +81,19 @@ IOService *WTLWirelessNative::probe(IOService *provider, SInt32 *score) {
     if (!on) {
         why = "disabled (MtkNativeEnabled false or boot-arg mtknative=0)";
     } else {
-        MtkNativeAbiResult r = mtkNativeAbiCheck(version, OSDynamicCast(OSDictionary, getProperty("MtkNativeAbi")), mtkNativeClassSize);
+        char abiMode[16] = {};
+        bool strictAbi = PE_parse_boot_argn("mtknativeabi", abiMode, sizeof(abiMode)) && !strcmp(abiMode, "strict");
+        MtkNativeAbiResult r = mtkNativeAbiCheck(version, OSDynamicCast(OSDictionary, getProperty("MtkNativeAbi")),
+                                                 mtkNativeClassSize, strictAbi);
         if (!r.ok) {
             snprintf(buf, sizeof(buf), "ABI not verified: %s", r.why);
             why = buf;
         } else {
             provider->setProperty("MtkNativeAbiBuild", r.build);
+            if (r.generalized) {
+                IOLog("WTLWirelessNative: ABI guard accepted via live class-size fallback (%s): %s\n", r.build, r.why);
+                provider->setProperty("MtkNativeAbiFallback", r.why);
+            }
         }
     }
     if (why) {

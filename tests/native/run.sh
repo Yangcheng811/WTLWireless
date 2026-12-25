@@ -8,3 +8,5 @@ OUT=../out/tests; [ -d ../../src/native ] && OUT=../../out/tests   # beside the 
 mkdir -p "$OUT"
 clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=undefined chanspec_test.c -o "$OUT/chanspec_test"
 "$OUT/chanspec_test"
+clang++ -std=c++17 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=undefined abi_test.cpp -o "$OUT/abi_test"
+"$OUT/abi_test"
