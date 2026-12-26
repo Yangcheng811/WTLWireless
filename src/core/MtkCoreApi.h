@@ -314,6 +314,14 @@ struct mtk_awdl_config {
     uint8_t _pad;
 };
 
+struct mtk_awdl_tx_item {
+    const uint8_t *frame;
+    uint32_t len;
+    uint8_t channel;
+    uint8_t _pad[3];
+    int rc;                     // filled by core: MTK_TX_*
+};
+
 struct mtk_awdl_ops {
     uint32_t version;           // MTK_CORE_AWDL_VER
     uint32_t size;              // sizeof(struct mtk_awdl_ops)
@@ -325,6 +333,8 @@ struct mtk_awdl_ops {
     int (*tx_action)(void *core, const uint8_t *frame, uint32_t len, uint8_t channel);
     // Queue an AWDL 802.11 Data frame (starting at 0x08) for TX on `channel` (0 = master). Gate held. Returns MTK_TX_*.
     int (*tx_data)(void *core, const uint8_t *frame, uint32_t len, uint8_t channel);
+    // Batch-queue/TX AWDL 802.11 Data frames under a single core work-loop gate + single DMA doorbell kick. Gate held.
+    uint32_t (*tx_data_batch)(void *core, struct mtk_awdl_tx_item *items, uint32_t count);
 };
 
 #ifdef __cplusplus

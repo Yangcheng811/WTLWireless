@@ -16,9 +16,12 @@ clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-r
 clang++ -std=c++17 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
   mtk_awdl_mcast_test.cpp -o "$OUT/mtk_awdl_mcast_test"
 clang++ -std=c++17 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
+  mtk_awdl_sched_test.cpp -o "$OUT/mtk_awdl_sched_test"
+clang++ -std=c++17 -O1 -g -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
   mtk_bt_altmac_test.cpp -o "$OUT/mtk_bt_altmac_test"
 "$OUT/mtk_rxdrop_test" || exit 1
 "$OUT/mtk_awdl_mcast_test" || exit 1
+"$OUT/mtk_awdl_sched_test" || exit 1
 "$OUT/mtk_bt_altmac_test" || exit 1
 "$OUT/mtk_super_test" || exit 1
 "$OUT/mtk_wpa_test" | tee "$OUT/result.txt"

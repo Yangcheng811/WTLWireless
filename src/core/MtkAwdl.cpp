@@ -24,6 +24,8 @@ constexpr uint16_t BMC_WCID = 19;
 constexpr uint16_t AWDL_BMC_WCID = 18;
 constexpr uint16_t AWDL_PEER_WCID = 2;
 constexpr uint32_t WTBL_UPDATE = 0x820d4380;
+constexpr uint32_t WTBLON_TOP_WDUCR = 0x820d4370;
+constexpr uint32_t WTBL_LMAC_BASE = 0x820d8000;
 constexpr uint8_t LMAC_WMM1_AC_BE = 5;            // MT7925 WMM1 AC_BE hardware queue (4*1 + 1)
 constexpr uint8_t Q_IDX_MGMT = 0x10;
 constexpr uint8_t RATE_IDX_OFDM6 = 18;
@@ -93,12 +95,22 @@ inline bool awdlAllowRxBa() {
     }
     return cached != 0;
 }
-inline bool awdlAllowFixedRate() {
+inline int awdlFixedRateMcs() {
+    static int cached = -2;
+    if (cached == -2) {
+        int v = 0;
+        if (PE_parse_boot_argn("mtkawdlfr", &v, sizeof(v)) && v >= 0 && v <= 9) cached = v;
+        else if (PE_parse_boot_argn("-mtkawdlfr", &v, sizeof(v))) cached = 7;
+        else cached = -1;
+    }
+    return cached;
+}
+inline bool awdlAllowWtblSeed() {
     static int cached = -1;
     if (cached < 0) {
         int v = 0;
-        bool dis = PE_parse_boot_argn("-mtkawdlnofr", &v, sizeof(v)) ||
-                   (PE_parse_boot_argn("mtkawdlnofr", &v, sizeof(v)) && v != 0);
+        bool dis = PE_parse_boot_argn("-mtkawdlnowtbl", &v, sizeof(v)) ||
+                   (PE_parse_boot_argn("mtkawdlnowtbl", &v, sizeof(v)) && v != 0);
         cached = dis ? 0 : 1;
     }
     return cached != 0;
@@ -143,6 +155,7 @@ const mtk_awdl_ops WTLWireless::kAwdlOps = {
     &WTLWireless::opAwdlSetConfig,
     &WTLWireless::opAwdlTxAction,
     &WTLWireless::opAwdlTxData,
+    &WTLWireless::opAwdlTxDataBatch,
 };
 
 int WTLWireless::opAwdlSetCallbacks(void *core, const mtk_awdl_callbacks *cb) {
@@ -185,6 +198,7 @@ int WTLWireless::opAwdlSetConfig(void *core, const mtk_awdl_config *cfg) {
             self->awdlSniffPending = false;
             self->awdlActReady = false;
             self->awdlTxHead = self->awdlTxTail = 0;
+            self->awdlBurst.reset();
         }
     }
     return 0;
@@ -213,47 +227,152 @@ int WTLWireless::opAwdlTxAction(void *core, const uint8_t *frame, uint32_t len, 
     return 0;
 }
 
-int WTLWireless::opAwdlTxData(void *core, const uint8_t *frame, uint32_t len, uint8_t channel) {
-    WTLWireless *self = static_cast<WTLWireless *>(core);
-    if (!self || !frame || len < 40 || len > sizeof(AwdlTxPkt::buf)) {
-        if (self) self->awdlTxDropCount++;
+int WTLWireless::awdlEnqueueOrTxData(const uint8_t *frame, uint32_t len, uint8_t channel, bool kick, bool *fastQueued,
+                                     uint32_t maxInflight) {
+    if (!frame || len < 40 || len > sizeof(AwdlTxPkt::buf)) {
+        awdlTxDropCount++;
         return MTK_TX_DROPPED;
     }
-    if (!self->awdlCfg.enabled || self->fwDead) {
-        self->awdlTxDropCount++;
+    if (!awdlCfg.enabled || fwDead) {
+        awdlTxDropCount++;
         return MTK_TX_DROPPED;
     }
     bool isUnicast = (frame[4] & 1) == 0;
     if (isUnicast) {
-        self->awdlLastTxDataTick = self->ticks;
+        awdlLastTxDataTick = ticks;
+        awdlBurst.noteUnicast(ticks);
         // If unicast destination is a new peer MAC, schedule STA_REC_UPDATE (WCID=2) on next tick
-        if (!self->awdlPeerStaActive || memcmp(self->awdlPeerStaMac, frame + 4, 6) != 0) {
-            memcpy(self->awdlWantPeerMac, frame + 4, 6);
-            self->awdlPeerStaPending = true;
+        if (!awdlPeerStaActive || memcmp(awdlPeerStaMac, frame + 4, 6) != 0) {
+            memcpy(awdlWantPeerMac, frame + 4, 6);
+            awdlPeerStaPending = true;
         }
     }
-    // Fast path: if already on target AWDL channel AND sniffer is OFF (full TX+ACK mode), transmit immediately.
-    uint8_t defCh = (self->awdlCfg.sec_master_ch > 14 && validAwdlChannel(self->awdlCfg.sec_master_ch))
-                        ? self->awdlCfg.sec_master_ch
-                        : self->awdlCfg.master_ch;
+    uint8_t defCh = (awdlCfg.sec_master_ch > 14 && validAwdlChannel(awdlCfg.sec_master_ch))
+                        ? awdlCfg.sec_master_ch
+                        : awdlCfg.master_ch;
     uint8_t wantCh = validAwdlChannel(channel) ? channel : defCh;
-    uint8_t curCh = (self->awdlMccState == 2) ? 149 : (self->awdlRocActive ? self->awdlRocCh : (self->linkUp ? self->tgtCh : 0));
-    if (mtkAwdlFastPathAllowed(isUnicast, self->awdlMccState) && curCh && !self->awdlSnifferOn &&
-        (self->awdlMccState == 2 || !self->awdlRocActive || self->awdlRocTxDone) &&
-        (wantCh == 0 || curCh == wantCh || self->awdlMccState == 2)) {
-        if (self->awdlTxRaw(frame, len, false)) return MTK_TX_OK;
+    bool fastOk = false;
+    bool homeFast = false;
+    uint32_t effCap = maxInflight ? maxInflight : txInflightMax;
+    int32_t rocRemMs = awdlRocActive ? (int32_t)(awdlRocEndAt - ticks) : 0;
+    // Strict FIFO invariant: NEVER let a new unicast packet jump ahead of older packets waiting in awdlTxQ!
+    bool queueEmpty = (awdlTxTail == awdlTxHead);
+    if (queueEmpty && mtkAwdlFastPathAllowed(isUnicast, awdlMccState)) {
+        if (isUnicast) {
+            bool bulkActive = awdlBurst.isBulkActive(ticks);
+            uint64_t nowUs = (awdlRocActive && bulkActive) ? awdlCoreNowUs() : 0;
+            bool schedFresh = bulkActive && awdlRocActive && awdlPeerSchedValid && nowUs >= awdlPeerHeardUs &&
+                              (nowUs - awdlPeerHeardUs) < kMtkAwdlPeerSchedFreshUs && awdlPeerEawUs != 0;
+            uint64_t peerRemUs = schedFresh ? mtkAwdlPeerChanRemUs(awdlPeerSchedValid, nowUs, awdlPeerHeardUs,
+                                                                   awdlPeerEndUs, awdlPeerEawUs, awdlPeerAnchorEaw,
+                                                                   awdlPeerSlots, awdlRocCh)
+                                            : 0ULL;
+            bool peerOnRoc = !bulkActive || !schedFresh || (peerRemUs > kMtkAwdlPeerSlotGuardUs);
+            fastOk = mtkAwdlUnicastFastPathOk(awdlSnifferOn, awdlMccState, awdlRocActive, awdlRocTxDone,
+                                              awdlRocCh, rocRemMs, schedFresh, peerOnRoc, linkUp, tgtCh, wantCh);
+            if (fastOk && bulkActive && awdlRocActive && awdlMccState != 2) {
+                uint64_t rocRemUs = (rocRemMs > 0) ? (uint64_t)rocRemMs * 1000ULL : 0ULL;
+                uint64_t effRemUs = schedFresh ? (peerRemUs < rocRemUs ? peerRemUs : rocRemUs) : rocRemUs;
+                uint32_t tierCap = mtkAwdlTierInflightCap(effRemUs, txInflightMax);
+                if (tierCap < effCap) effCap = tierCap;
+                if (effCap == 0) fastOk = false;
+            }
+            if (!fastOk && awdlRocActive && awdlRocTxDone && !awdlSnifferOn) {
+                if (rocRemMs <= kMtkAwdlRocTxGuardMs) awdlTailHold++;
+                else if (schedFresh && !peerOnRoc) awdlSlotPause++;
+            }
+            homeFast = fastOk && awdlMccState != 2 && !awdlRocActive;
+        } else {
+            // Multicast fast path is only allowed in HW MCC (mtkAwdlFastPathAllowed); ROC/home-ch multicast
+            // always goes through awdlTxQ + MtkAwdlMcast guard & +12 ms retry ring.
+            fastOk = (awdlMccState == 2 && !awdlSnifferOn);
+        }
     }
-    uint32_t next = (self->awdlTxHead + 1) % kAwdlTxQ;
-    if (next == self->awdlTxTail) {
-        self->awdlTxDropCount++;
+    if (fastOk && txInFlight < effCap && awdlTxRaw(frame, len, false, kick)) {
+        if (homeFast) awdlHomeFastTx++;
+        if (fastQueued) *fastQueued = true;
+        return MTK_TX_OK;
+    }
+    if (!awdlTxQ) {
+        awdlTxQ = (AwdlTxPkt *)IOMallocZero(sizeof(AwdlTxPkt) * kAwdlTxQ);
+        if (!awdlTxQ) {
+            awdlTxDropCount++;
+            return MTK_TX_DROPPED;
+        }
+    }
+    uint32_t next = (awdlTxHead + 1) % kAwdlTxQ;
+    if (next == awdlTxTail) {
+        awdlTxDropCount++;
         return MTK_TX_STALL;
     }
-    AwdlTxPkt &slot = self->awdlTxQ[self->awdlTxHead];
+    AwdlTxPkt &slot = awdlTxQ[awdlTxHead];
     slot.len = (uint16_t)len;
     slot.ch = wantCh;
     memcpy(slot.buf, frame, len);
-    self->awdlTxHead = next;
+    awdlTxHead = next;
     return MTK_TX_OK;
+}
+
+int WTLWireless::opAwdlTxData(void *core, const uint8_t *frame, uint32_t len, uint8_t channel) {
+    WTLWireless *self = static_cast<WTLWireless *>(core);
+    if (!self) return MTK_TX_DROPPED;
+    return self->awdlEnqueueOrTxData(frame, len, channel, true, nullptr);
+}
+
+uint32_t WTLWireless::opAwdlTxDataBatch(void *core, mtk_awdl_tx_item *items, uint32_t count) {
+    WTLWireless *self = static_cast<WTLWireless *>(core);
+    if (!self || !items || !count) return 0;
+    self->awdlBatchCalls++;
+    // Reclaim completed TX-free tokens and pull incoming iPhone QUIC ACKs immediately on the gate
+    // BEFORE draining awdlTxQ / queuing new frames so FIFO order is preserved with zero latency!
+    if (!self->fwDead && (self->txInFlight >= 32u || self->awdlTxTail != self->awdlTxHead || (self->awdlBatchCalls & 3u) == 0)) {
+        self->pollRx();
+        if (self->rxQueued && self->fe.rx_flush) {
+            self->fe.rx_flush(self->fe.ctx);
+            self->rxQueued = false;
+        }
+    }
+    bool needKick = false;
+    uint32_t tierCap = self->txInflightMax;
+    // If awdlTxQ holds older frames (e.g. from peer ch-40 gap or prior cap), drain them FIRST in strict FIFO order!
+    if (!self->fwDead && self->awdlCfg.enabled && !self->awdlSnifferOn && self->awdlTxTail != self->awdlTxHead) {
+        if (self->awdlMccState == 2) {
+            if (self->txInFlight < tierCap) {
+                uint32_t sent = self->awdlDrainTxQ(tierCap - self->txInFlight, 65, self->awdlRocCh ? self->awdlRocCh : 149,
+                                                   false, true, false, tierCap);
+                if (sent > 0) { needKick = true; self->awdlTxQDrainInline++; }
+            }
+        } else if (self->awdlRocActive && self->awdlRocTxDone) {
+            int32_t remMs = (int32_t)(self->awdlRocEndAt - self->ticks);
+            bool bulkActive = self->awdlBurst.isBulkActive(self->ticks);
+            if (bulkActive) {
+                uint64_t nowUs = awdlCoreNowUs();
+                bool schedFresh = self->awdlPeerSchedValid && nowUs >= self->awdlPeerHeardUs &&
+                                  (nowUs - self->awdlPeerHeardUs) < kMtkAwdlPeerSchedFreshUs && self->awdlPeerEawUs != 0;
+                uint64_t peerRemUs = schedFresh ? mtkAwdlPeerChanRemUs(self->awdlPeerSchedValid, nowUs, self->awdlPeerHeardUs,
+                                                                       self->awdlPeerEndUs, self->awdlPeerEawUs, self->awdlPeerAnchorEaw,
+                                                                       self->awdlPeerSlots, self->awdlRocCh)
+                                                : 0ULL;
+                uint64_t rocRemUs = (remMs > 0) ? (uint64_t)remMs * 1000ULL : 0ULL;
+                uint64_t effRemUs = schedFresh ? (peerRemUs < rocRemUs ? peerRemUs : rocRemUs) : rocRemUs;
+                tierCap = mtkAwdlTierInflightCap(effRemUs, self->txInflightMax);
+            }
+            if (tierCap > 0 && self->txInFlight < tierCap) {
+                uint32_t sent = self->awdlDrainTxQ(tierCap - self->txInFlight, remMs, self->awdlRocCh,
+                                                   true, true, false, tierCap);
+                if (sent > 0) { needKick = true; self->awdlTxQDrainInline++; }
+            }
+        }
+    }
+    uint32_t ok = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        bool fq = false;
+        items[i].rc = self->awdlEnqueueOrTxData(items[i].frame, items[i].len, items[i].channel, false, &fq, tierCap);
+        if (fq) needKick = true;
+        if (items[i].rc == MTK_TX_OK) ok++;
+    }
+    if (needKick) self->txKick();
+    return ok;
 }
 
 // Apply RX filter via official UNI_BAND_CONFIG_SET_MAC80211_RX_FILTER MCU command, then clear
@@ -512,6 +631,8 @@ void WTLWireless::awdlResetAfterReload() {
     awdlMccFails = 0;
     awdlPeerStaActive = false;
     awdlPeerStaPending = false;
+    awdlWtblSeeded = false;
+    awdlWtblFallback = false;
     awdlRaFixActive = false;
     awdlRaFixMcs = 0;
     awdlSnifferOn = false;
@@ -525,6 +646,7 @@ void WTLWireless::awdlResetAfterReload() {
     awdlMcastRetry.clear();
     awdlFilterRelaxed = false;
     awdlTxHead = awdlTxTail = 0;
+    awdlBurst.reset();
     awdlActReady = false;
     awdlVifPending = (awdlCfg.enabled != 0);
     awdlFilterPending = (awdlCfg.enabled != 0);
@@ -671,99 +793,203 @@ void WTLWireless::awdlActivateBss1(uint8_t ch) {
     }
 }
 
+// Bind BSS_IDX=1's primary sta_idx to AWDL_PEER_WCID (2) so both ToDS=0/FromDS=0 RX A-MPDU
+// and STA_REC_UPDATE NONE->ASSOC VHT80 RA initialization see the active peer WCID + 80 MHz RLM.
+void WTLWireless::awdlBindPeerBss() {
+    if (fwDead || inDispatch || !awdlVifActive || awdlRocUseBss0) return;
+    uint8_t msg[4 + 32 + 16] = {};
+    msg[0] = AWDL_BSS_IDX;
+    uint8_t *p = msg + 4;
+    put16(p + 0, 0); put16(p + 2, 32);              // UNI_BSS_INFO_BASIC
+    p[4] = 1;                                       // active
+    p[5] = AWDL_OMAC_IDX;                           // omac_idx (1)
+    p[6] = AWDL_BSS_IDX;                            // hw_bss_idx (1)
+    p[7] = bandIdx();                               // band_idx (0xff)
+    put32(p + 8, awdlIbssMode ? CONNECTION_IBSS_ADHOC : 0x10001u);
+    p[12] = 0;                                      // conn_state = CONNECTED
+    p[13] = AWDL_BSS_IDX;                           // wmm_idx = 1
+    memcpy(p + 14, awdlVifBssid, 6);
+    put16(p + 20, AWDL_BMC_WCID);                   // bmc_tx_wlan_idx = 18
+    put16(p + 22, 100);                             // bcn_interval
+    p[24] = 1;                                      // dtim_period
+    p[25] = 0x01 | 0x10 | 0x20;                     // A | AN | AC (5 GHz)
+    put16(p + 26, AWDL_PEER_WCID);                  // sta_idx = WCID 2 (active peer!)
+    put16(p + 28, 3);                               // nonht_basic_phy (OFDM)
+    p[31] = AWDL_BSS_IDX;                           // link_idx = 1
+    p += 32;
+    uint8_t rlmCh = 149, rlmCenter = 149, rlmBw = 0, rlmSco = 0;
+    awdlChanParams(rlmCh, awdlAllow80MHz() && !awdlForce20Runtime, rlmCenter, rlmBw, rlmSco);
+    put16(p + 0, 2); put16(p + 2, 16);              // UNI_BSS_INFO_RLM
+    p[4] = rlmCh;
+    p[5] = rlmCenter;
+    p[7] = rlmBw;
+    p[8] = 2; p[9] = 2;
+    p[10] = rlmBw ? 4 : 0;
+    p[11] = rlmSco;
+    p[12] = 2;
+    awdlPeerBssRc = uniCmd(UNI_BSS_INFO_UPDATE, msg, sizeof(msg), false, nullptr, 0, nullptr);
+}
+
+// Seed WCID=2 LWTBL DW6 (LDPC+SGI), DW9 (FCAP=2 80 MHz), and DW10..DW13 (8-step VHT 2x2 MCS 9..1x1 MCS 0 fallback ladder,
+// verified verbatim from en0's live WCID=1 LWTBL on MT7925) only when firmware leaves WCID=2 stuck at OFDM.
+void WTLWireless::awdlSeedPeerWtblVht() {
+    if (!mmio || !chipConfirmed || !awdlPeerStaActive || awdlForce20Runtime || awdlWtblFallback) return;
+    if (!awdlAllowWtblSeed()) return;
+    wr(WTBLON_TOP_WDUCR, 0); // Group 0 covers WCID 0..127
+    auto wAddr = [](uint8_t dw) -> uint32_t {
+        return WTBL_LMAC_BASE | (((uint32_t)AWDL_PEER_WCID & 0x7fu) << 8) | (((uint32_t)dw & 0x3fu) << 2);
+    };
+    uint32_t dw6 = rr(wAddr(6));
+    // Set LDPC_HT (bit 10), LDPC_VHT (bit 11), SGI20/40/80 (bits 12..14) = 0x7c00 (matching live en0 w1=0x00557c05)
+    wr(wAddr(6), dw6 | 0x7c00u);
+    if (awdlAllow80MHz()) {
+        // Set FCAP = 2 (80 MHz, bits 21:20 = 0x00200000, verified verbatim from live en0 w1 DW9=0x002000xx)
+        uint32_t dw9 = rr(wAddr(9));
+        wr(wAddr(9), (dw9 & ~(3u << 20)) | (2u << 20));
+    }
+    // Exact 8-step VHT 2x2 -> 1x1 hardware fallback ladder from live en0 w1 LWTBL:
+    // RATE1=0x0509 (VHT 2x2 MCS9), RATE2=0x0507 (MCS7), RATE3=0x0505, RATE4=0x0504,
+    // RATE5=0x0503, RATE6=0x0102 (1x1 MCS2), RATE7=0x0101, RATE8=0x0100 (1x1 MCS0)
+    wr(wAddr(10), 0x05070509u);
+    wr(wAddr(11), 0x05040505u);
+    wr(wAddr(12), 0x01020503u);
+    wr(wAddr(13), 0x01000101u);
+    awdlWtbl9After = rr(wAddr(9));
+    awdlWtblAfter = rr(wAddr(10));
+    awdlWtblSeeded = ((awdlWtblAfter & 0x03c0u) >= 0x0080u);
+}
+
+void WTLWireless::awdlEnsureWtblSeeded(bool countRevert) {
+    if (!awdlWtblSeeded || awdlForce20Runtime || awdlWtblFallback || !mmio || !chipConfirmed) return;
+    wr(WTBLON_TOP_WDUCR, 0);
+    uint32_t curDw10 = rr(WTBL_LMAC_BASE | (((uint32_t)AWDL_PEER_WCID & 0x7fu) << 8) | (10u << 2));
+    uint32_t curDw9 = rr(WTBL_LMAC_BASE | (((uint32_t)AWDL_PEER_WCID & 0x7fu) << 8) | (9u << 2));
+    bool needRate = (curDw10 & 0x03c0u) < 0x0080u;
+    bool needBw = awdlAllow80MHz() && (((awdlWtbl9After >> 20) & 3u) == 2u) && (((curDw9 >> 20) & 3u) < 2u);
+    if (needRate || needBw) {
+        if (countRevert) {
+            if (needRate) awdlWtblReverts++;
+            if (needBw) awdlWtbl9Reverts++;
+        }
+        awdlSeedPeerWtblVht();
+    }
+}
+
 // Install / update a real WTBL station record (WCID=2, muar_idx=OMAC_IDX=1) for the active AWDL peer
-// with HT 2x2 + VHT 2x2 + RA so MT7925 hardware sends SIFS ACKs and uses high MCS!
+// using the exact 2-step NONE(newly=true) -> awdlBindPeerBss() -> ASSOC(newly=false) sequence from
+// MtkJoin.cpp & Linux mt7925_mcu_sta_update so MT7925 Connac3 firmware initializes VHT 80 MHz 2x2 RA.
 void WTLWireless::awdlUpdatePeerSta() {
     if (fwDead || inDispatch || !awdlVifActive) return;
     bool nonZero = false;
     for (int i = 0; i < 6; i++) nonZero |= awdlWantPeerMac[i] != 0;
     if (!nonZero || (awdlWantPeerMac[0] & 1)) { awdlPeerStaPending = false; return; }
     uint8_t staBss = (awdlVifActive && !awdlRocUseBss0) ? AWDL_BSS_IDX : BSS_IDX;
-    bool newly = !awdlPeerStaActive;
-    uint8_t msg[8 + 20 + 8 + 16 + 12 + 16 + 16 + 28 + 8] = {};
-    msg[0] = staBss;
-    msg[1] = AWDL_PEER_WCID & 0xff;
-    msg[4] = 1;                             // is_tlv_append
-    msg[5] = AWDL_OMAC_IDX;                 // muar_idx = OMAC_IDX 1 (awdl0 MAC for hardware ACK!)
-    msg[6] = AWDL_PEER_WCID >> 8;
-    uint8_t *p = msg + 8;
-    // STA_REC_BASIC (tag 0, len 20)
-    // CRITICAL: Keep BSS1 as CONNECTION_IBSS_ADHOC (unlocks ToDS=0/FromDS=0 RX A-MPDU scoreboard -> 8.7+ MB/s!),
-    // while using CONNECTION_INFRA_AP (0x10002) on WCID=2 so MT7925 HW RA runs VHT 80 MHz 2x2 MCS 9 (866 Mbps)
-    // instead of capping IBSS STA to legacy 18 Mbps OFDM!
-    put16(p + 0, 0); put16(p + 2, 20);
+    bool needInit = !awdlPeerStaActive || memcmp(awdlPeerStaMac, awdlWantPeerMac, 6) != 0;
     uint32_t staConn = (awdlMccState == 2) ? CONNECTION_P2P_GC : 0x10002u;
-    put32(p + 4, staConn);
-    p[8] = 2;                               // CONN_STATE_PORT_SECURE
-    p[9] = 1;                               // QoS 0x88 data
-    put16(p + 10, 1);                       // aid
-    memcpy(p + 12, awdlWantPeerMac, 6);
-    put16(p + 18, newly ? 3 : 1);           // EXTRA_INFO_VER | NEW
-    p += 20;
-    // Linux mt7925_mcu_sta_cmd order: BASIC, PHY, HT, VHT, RA, STATE, MLD, HDR_TRANS
-    // STA_REC_PHY (tag 0x15, len 12)
-    put16(p + 0, 0x15); put16(p + 2, 12);
-    put16(p + 4, 0x0150);                   // OFDM 6/12/24 basic
-    p[6] = (1u << 3) | (1u << 4) | (1u << 5); // OFDM | HT | VHT
-    p[7] = 0x1b;                            // AMPDU param: max 64K, spacing 8us
-    p[10] = 7;                              // VHT max_ampdu_len exponent
-    p += 12;
-    // STA_REC_HT (tag 9, len 8): exact MtkJoin.cpp tag/len!
-    put16(p + 0, 9); put16(p + 2, 8);
-    put16(p + 4, (awdlAllow80MHz() && !awdlForce20Runtime) ? 0x016f : 0x012d); // 40MHz+SGI40 when 80MHz allowed, else 20MHz+SGI20
-    p += 8;
-    // STA_REC_VHT (tag 10, len 16): exact MtkJoin.cpp tag/len!
-    put16(p + 0, 10); put16(p + 2, 16);
-    put32(p + 4, 0x038001b2);
-    put16(p + 8, 0xfffa);                   // 2-stream MCS 0..9
-    put16(p + 10, 0xfffa);
-    p += 16;
-    // STA_REC_RA (tag 1, len 16): exact MtkJoin.cpp layout (ra[6]=MCS0..7, ra[7]=MCS8..15)!
-    put16(p + 0, 1); put16(p + 2, 16);
-    put16(p + 4, 0x0ff0);                   // RA_LEGACY_OFDM 6..54
-    p[6] = 0xff;                            // HT MCS 0..7
-    p[7] = 0xff;                            // HT MCS 8..15
-    p += 16;
-    // STA_REC_STATE (tag 7, len 16)
-    put16(p + 0, 7); put16(p + 2, 16);
-    p[4] = 2;                               // associated
     uint8_t staBw = (awdlAllow80MHz() && !awdlForce20Runtime) ? 2 : 0;
-    p[12] = (uint8_t)(staBw | (2u << 4));   // vht_opmode: 80 MHz (or 20 MHz fallback) | 2 streams
-    p += 16;
-    // STA_REC_MLD (tag 0x20, len 28): REQUIRED on MT7925 Connac3 for any unicast WCID!
-    put16(p + 0, 0x20); put16(p + 2, 28);
-    memcpy(p + 4, awdlWantPeerMac, 6);
-    put16(p + 10, AWDL_PEER_WCID);
-    put16(p + 14, AWDL_PEER_WCID);
-    p[16] = 1;
-    put16(p + 20, AWDL_PEER_WCID);
-    p[22] = staBss;
-    p += 28;
-    // STA_REC_HDR_TRANS (tag 0x2b, len 8): disable RX header translation (keep raw 802.11!)
-    put16(p + 0, 0x2b); put16(p + 2, 8);
-    p[4] = 0; p[5] = 0; p[6] = 1;           // from_ds=0, to_ds=0, dis_rx_hdr_tran=1
-    awdlPeerStaRc = uniCmd(UNI_STA_REC_UPDATE, msg, sizeof(msg), false, nullptr, 0, nullptr);
-    if (fwLogCtrl) IOLog("WTLWirelessAWDL: peerSta bss=%u wcid=%u rc=%d\n", staBss, AWDL_PEER_WCID, awdlPeerStaRc);
+
+    auto sendPeerSta = [&](uint8_t state, bool newly) -> int {
+        uint8_t msg[8 + 20 + 12 + 8 + 16 + 16 + 16 + 28 + 8] = {};
+        msg[0] = staBss;
+        msg[1] = AWDL_PEER_WCID & 0xff;
+        msg[4] = 1;                             // is_tlv_append
+        msg[5] = AWDL_OMAC_IDX;                 // muar_idx = OMAC_IDX 1 (awdl0 MAC for hardware ACK!)
+        msg[6] = AWDL_PEER_WCID >> 8;
+        uint8_t *p = msg + 8;
+        // STA_REC_BASIC (tag 0, len 20)
+        put16(p + 0, 0); put16(p + 2, 20);
+        put32(p + 4, staConn);
+        p[8] = 2;                               // CONN_STATE_PORT_SECURE
+        p[9] = 1;                               // QoS 0x88 data
+        put16(p + 10, state ? 1 : 0);           // aid
+        memcpy(p + 12, awdlWantPeerMac, 6);
+        put16(p + 18, newly ? 3 : 1);           // EXTRA_INFO_VER | NEW only on state=0 creation!
+        p += 20;
+        // STA_REC_PHY (tag 0x15, len 12)
+        put16(p + 0, 0x15); put16(p + 2, 12);
+        put16(p + 4, 0x0150);                   // OFDM 6/12/24 basic
+        p[6] = state ? (uint8_t)((1u << 3) | (1u << 4) | (1u << 5)) : (uint8_t)(1u << 3);
+        if (state) {
+            p[7] = 0x13;                        // AMPDU param: max 64K (3), spacing 2us (4<<2)
+            p[10] = 7;                          // VHT max_ampdu_len exponent
+        }
+        p += 12;
+        if (state) {
+            // STA_REC_HT (tag 9, len 8)
+            put16(p + 0, 9); put16(p + 2, 8);
+            put16(p + 4, staBw ? 0x016f : 0x012d);
+            p += 8;
+            // STA_REC_VHT (tag 10, len 16)
+            put16(p + 0, 10); put16(p + 2, 16);
+            put32(p + 4, 0x038001b2);
+            put16(p + 8, 0xfffa);               // 2-stream MCS 0..9
+            put16(p + 10, 0xfffa);
+            p += 16;
+        }
+        // STA_REC_RA (tag 1, len 16): RA_LEGACY_OFDM = 0xff << 6 = 0x3fc0
+        put16(p + 0, 1); put16(p + 2, 16);
+        put16(p + 4, 0x3fc0);
+        if (state) {
+            p[6] = 0xff;                        // HT MCS 0..7
+            p[7] = 0xff;                        // HT MCS 8..15
+        }
+        p += 16;
+        // STA_REC_STATE (tag 7, len 16)
+        put16(p + 0, 7); put16(p + 2, 16);
+        p[4] = state;
+        if (state) p[12] = (uint8_t)(staBw | (2u << 4)); // vht_opmode: 80 MHz (or 20 MHz) | 2 streams
+        p += 16;
+        if (state) {
+            // STA_REC_MLD (tag 0x20, len 28): REQUIRED on MT7925 Connac3 for any unicast WCID!
+            put16(p + 0, 0x20); put16(p + 2, 28);
+            memcpy(p + 4, awdlWantPeerMac, 6);
+            put16(p + 10, AWDL_PEER_WCID);
+            put16(p + 14, AWDL_PEER_WCID);
+            p[16] = 1;
+            put16(p + 20, AWDL_PEER_WCID);
+            p[22] = staBss;
+            p += 28;
+        }
+        // STA_REC_HDR_TRANS (tag 0x2b, len 8): disable RX header translation (keep raw 802.11!)
+        put16(p + 0, 0x2b); put16(p + 2, 8);
+        p[4] = 0; p[5] = 0; p[6] = 1;           // from_ds=0, to_ds=0, dis_rx_hdr_tran=1
+        p += 8;
+        return uniCmd(UNI_STA_REC_UPDATE, msg, (uint32_t)(p - msg), false, nullptr, 0, nullptr);
+    };
+
+    if (needInit) {
+        (void)sendPeerSta(0, true);
+    }
+    awdlPeerStaRc = sendPeerSta(2, false);
+    if (fwLogCtrl) IOLog("WTLWirelessAWDL: peerSta bss=%u wcid=%u init=%u rc=%d\n",
+                         staBss, AWDL_PEER_WCID, needInit ? 1u : 0u, awdlPeerStaRc);
     if (awdlPeerStaRc == 0) {
         awdlPeerStaActive = true;
         memcpy(awdlPeerStaMac, awdlWantPeerMac, 6);
         if (mmio && chipConfirmed) {
             rmw(WTBL_UPDATE, 0xfff | (1u << 14), AWDL_PEER_WCID | (1u << 14));
             pollMsec(WTBL_UPDATE, 1u << 31, 0, 20, 1);
+            wr(WTBLON_TOP_WDUCR, 0);
+            awdlWtblBefore = rr(WTBL_LMAC_BASE | (((uint32_t)AWDL_PEER_WCID & 0x7fu) << 8) | (10u << 2));
+            awdlWtblAfter = awdlWtblBefore;
+            awdlWtblSeeded = false;
+            if ((awdlWtblBefore & 0x03c0u) < 0x0080u) {
+                awdlSeedPeerWtblVht();
+            }
         }
-        if (staBss == AWDL_BSS_IDX && awdlAllowFixedRate()) {
-            awdlSetPeerFixedRate(true, 7);
+        int frMcs = awdlFixedRateMcs();
+        if (staBss == AWDL_BSS_IDX && frMcs >= 0) {
+            awdlSetPeerFixedRate(true, (uint8_t)frMcs);
         }
     }
     awdlPeerStaPending = false;
 }
 
-// Program STA_REC_RA_UPDATE (tag 3, struct sta_rec_ra_fixed) on BSS1 WCID=2 so MT7925 uses
-// VHT 80 MHz 2x2 (650 Mbps at MCS 7) WITH full 64-frame TX A-MPDU on WMM1 AC_BE instead of
-// staying stuck at legacy 36 Mbps OFDM on an unassociated IBSS BSS!
+// Optional opt-in fixed-rate override (-mtkawdlfr / mtkawdlfr=<0..9>). Default is MT7925 HW auto-RA
+// matching en0 (MtkJoin.cpp never sends STA_REC_RA_UPDATE, which uses a Connac2 25-byte TLV).
 int WTLWireless::awdlSetPeerFixedRate(bool fixed, uint8_t mcs) {
     if (fwDead || inDispatch || !awdlVifActive || awdlRocUseBss0 || !awdlPeerStaActive) return -1;
-    uint8_t msg[8 + 25] = {};
+    uint8_t msg[8 + 28] = {};
     msg[0] = AWDL_BSS_IDX;
     msg[1] = AWDL_PEER_WCID & 0xff;
     msg[4] = 1;                             // is_tlv_append
@@ -771,16 +997,19 @@ int WTLWireless::awdlSetPeerFixedRate(bool fixed, uint8_t mcs) {
     msg[6] = AWDL_PEER_WCID >> 8;
     uint8_t *t = msg + 8;
     put16(t + 0, 3);                        // STA_REC_RA_UPDATE
-    put16(t + 2, 25);                       // sizeof(struct sta_rec_ra_fixed)
+    put16(t + 2, 28);                       // 4-byte aligned length
     put32(t + 4, fixed ? 3u : 20u);         // RATE_PARAM_FIXED (3) / RATE_PARAM_AUTO (20)
     if (fixed) {
+        uint8_t bw = (awdlAllow80MHz() && !awdlForce20Runtime) ? 2u : 0u;
+        t[9] = bw;                          // op_vht_chan_width
+        t[10] = 1;                          // op_vht_rx_nss (2 streams = nss - 1)
         t[12] = 4;                          // phy.type = MT_PHY_TYPE_VHT
         t[13] = 0;                          // phy.flag
         t[14] = 0;                          // phy.stbc
         t[15] = 1;                          // phy.sgi (Short GI)
-        t[16] = (awdlAllow80MHz() && !awdlForce20Runtime) ? 2u : 0u; // phy.bw = CMD_CBW_80MHZ
+        t[16] = bw;                         // phy.bw = CMD_CBW_80MHZ
         t[17] = 1;                          // phy.ldpc
-        t[18] = mcs;                        // phy.mcs (7 = 650 Mbps 2x2 80 MHz)
+        t[18] = mcs;                        // phy.mcs
         t[19] = 2;                          // phy.nss (2 streams)
         t[20] = 0;                          // phy.he_ltf
         t[23] = 1;                          // is_5g
@@ -890,7 +1119,8 @@ bool WTLWireless::awdlHandleRxData(const uint8_t *f, uint32_t flen, int8_t rssi)
     memcpy(awdlLastPeer, f + 10, 6);
     awdlLastRssi = rssi;
     if (!(f[4] & 1)) {
-        awdlLastTxDataTick = ticks; // Keep high-speed continuous 80 MHz ROC dwell active during RX-heavy AirDrop too!
+        awdlLastTxDataTick = ticks;
+        awdlBurst.noteUnicast(ticks); // Enter bulk 80 MHz ROC mode on RX-heavy AirDrop too (>=32 unicast/500 ms)!
     }
     uint8_t ch = awdlRocActive ? awdlRocCh : (linkUp ? tgtCh : awdlCfg.master_ch);
     if (!ch) ch = 149;
@@ -1036,7 +1266,7 @@ void WTLWireless::awdlRxBaCheckTimeout() {
             uint16_t sn = (uint16_t)((t.head + i) & AWDL_SN_MASK);
             AwdlBaSlot &s = t.slots[sn % t.size];
             if (!s.len) continue;
-            if ((int32_t)(ticks - s.at) < 40) break;
+            if ((int32_t)(ticks - s.at) < 12) break;
             awdlRxBaTimeouts++;
             t.head = sn;
             awdlRxBaReleaseHead(tid);
@@ -1191,6 +1421,7 @@ void WTLWireless::awdlBaService() {
             if (awdlTxBaLastRc == 0) {
                 awdlTxBaWin = win;
                 awdlTxBaSessions++;
+                awdlTxBaStartTick = ticks;
                 IOLog("WTLWirelessAWDL: TX Block-Ack active on WMM1 (win=%u ssn=%u)\n", win, awdlTxBaSsn);
             }
         } else if (action == 2 && flen >= 28) {             // DELBA
@@ -1202,13 +1433,16 @@ void WTLWireless::awdlBaService() {
                 awdlStaBa(tid, 0, 0, false, false);
             } else if (!peerWasOrig && tid == 0) {
                 awdlStaBa(0, 0, 0, true, false);
-                awdlTxBaDelbas++;
-                if (awdlTxBaDelbas >= 2) {
-                    awdlTxBaState = 3;                      // Stop retrying after 2 DELBAs
+                // Only count rapid DELBA (< 3 s after setup) as a rejection; normal idle teardown DELBA
+                // between transfers simply resets state so subsequent transfers renegotiate 64-frame A-MPDU!
+                bool rapidReject = awdlTxBaStartTick && (uint32_t)(ticks - awdlTxBaStartTick) < 3000u;
+                if (rapidReject) awdlTxBaDelbas++;
+                if (awdlTxBaDelbas >= 3) {
+                    awdlTxBaState = 3;
                 } else {
                     awdlTxBaState = 0;
                     awdlTxBaRetries = 0;
-                    awdlTxBaNextTick = ticks + 5000;
+                    awdlTxBaNextTick = ticks + (rapidReject ? 5000u : 200u);
                 }
             }
         }
@@ -1346,15 +1580,15 @@ void WTLWireless::awdlRocAbort() {
     awdlSniffPending = false;
     awdlSniffOffAt = 0;
     awdlMcastRetry.clear();
-    bool da = (awdlTxTail != awdlTxHead) || (awdlLastTxDataTick && (int32_t)(ticks - awdlLastTxDataTick) < 2500);
+    bool da = (awdlTxTail != awdlTxHead) || awdlBurst.isBulkActive(ticks);
     uint64_t nowUs = awdlCoreNowUs();
     bool peerFresh = awdlPeerSchedValid && nowUs >= awdlPeerHeardUs && (nowUs - awdlPeerHeardUs) < 3000000ULL;
-    // Keep en0 home-channel airtime >80% when idle (350 ms gap); wake quickly when peer is nearby or AirDrop is active!
-    awdlRocNextAt = ticks + (da ? 4u : (peerFresh ? 60u : AWDL_ROC_PERIOD_MS));
+    // Keep en0 home-channel airtime >80% when idle (220 ms gap); wake immediately (1 ms) during active AirDrop!
+    awdlRocNextAt = ticks + (da ? 1u : (peerFresh ? 60u : AWDL_ROC_PERIOD_MS));
     awdlLastRocTick = ticks;
 }
 
-bool WTLWireless::awdlTxRaw(const uint8_t *f, uint32_t flen, bool isAction) {
+bool WTLWireless::awdlTxRaw(const uint8_t *f, uint32_t flen, bool isAction, bool kick) {
     if (!f || flen < 24 || flen > 1900 || fwDead) return false;
     if (!txSlotReady(false)) return false;
     memcpy(txData.bufs.va + txData.head * txData.bufSize + 128, f, flen);
@@ -1362,7 +1596,7 @@ bool WTLWireless::awdlTxRaw(const uint8_t *f, uint32_t flen, bool isAction) {
     uint8_t omac = awdlVifActive ? AWDL_OMAC_IDX : 0;
     uint16_t bmcWcid = (awdlVifActive && !awdlRocUseBss0) ? AWDL_BMC_WCID : BMC_WCID;
     if (isAction) {
-        txQueue(flen, Q_IDX_MGMT, 0, 13, RATE_IDX_OFDM6, true, (awdlTxActCount & 7) == 0, 24, 0, false, bmcWcid, omac);
+        txQueue(flen, Q_IDX_MGMT, 0, 13, RATE_IDX_OFDM6, true, (awdlTxActCount & 7) == 0, 24, 0, false, bmcWcid, omac, kick);
         awdlTxActCount++;
     } else {
         bool usePeerWcid = !mcast && awdlPeerStaActive && memcmp(f + 4, awdlPeerStaMac, 6) == 0;
@@ -1379,21 +1613,24 @@ bool WTLWireless::awdlTxRaw(const uint8_t *f, uint32_t flen, bool isAction) {
         }
         uint8_t qIdx = (usePeerWcid && awdlUseWmm1 && awdlVifActive && !awdlRocUseBss0) ? LMAC_WMM1_AC_BE : Q_IDX_MGMT;
         uint8_t rate = usePeerWcid ? 0 : RATE_IDX_OFDM6;
-        // Sample TXS on first 16 unicast packets (for instant rate/fallback detection) then 1 in 128 so TXD3_BA_DISABLE doesn't split 64-frame A-MPDU bursts.
-        bool wantStatus = !usePeerWcid || awdlTxUniCount < 16u || ((awdlTxUniCount & 127u) == 0);
-        txQueue(flen, qIdx, 2, stype, rate, noAck, wantStatus, hdrLen, 0, false, wcid, omac);
+        // Sample TXS on first 32 unicast packets (for instant rate/fallback detection) then 1 in 512 so TXD3_BA_DISABLE rarely splits 64-frame A-MPDU bursts.
+        bool wantStatus = !usePeerWcid || awdlTxUniCount < 32u || ((awdlTxUniCount & 511u) == 0);
+        txQueue(flen, qIdx, 2, stype, rate, noAck, wantStatus, hdrLen, 0, false, wcid, omac, kick);
         awdlTxDataCount++;
         if (usePeerWcid) awdlTxUniCount++;
     }
     return true;
 }
 
-bool WTLWireless::awdlTxQHasSendable(int32_t remMs, uint8_t curCh) const {
+bool WTLWireless::awdlTxQHasSendable(int32_t remMs, uint8_t curCh, bool peerCanTx) const {
+    if (!awdlTxQ) return false;
     uint32_t idx = awdlTxTail;
     while (idx != awdlTxHead) {
         const AwdlTxPkt &pkt = awdlTxQ[idx];
-        if (!mtkAwdlIsMcastFrame(pkt.buf, pkt.len) ||
-            mtkAwdlMcastCanTxInRoc(remMs, pkt.ch, curCh, awdlPeerSchedValid)) {
+        bool isMcast = mtkAwdlIsMcastFrame(pkt.buf, pkt.len);
+        if (!isMcast) {
+            if (peerCanTx && remMs > kMtkAwdlRocTxGuardMs) return true;
+        } else if (peerCanTx && mtkAwdlMcastCanTxInRoc(remMs, pkt.ch, curCh, awdlPeerSchedValid)) {
             return true;
         }
         idx = (idx + 1) % kAwdlTxQ;
@@ -1401,14 +1638,26 @@ bool WTLWireless::awdlTxQHasSendable(int32_t remMs, uint8_t curCh) const {
     return false;
 }
 
-uint32_t WTLWireless::awdlDrainTxQ(uint32_t budget, int32_t remMs, uint8_t curCh, bool inRoc) {
+uint32_t WTLWireless::awdlDrainTxQ(uint32_t budget, int32_t remMs, uint8_t curCh, bool inRoc, bool peerCanTx,
+                                   bool kick, uint32_t maxInflight) {
+    if (!awdlTxQ) return 0;
     uint32_t queued = (awdlTxHead + kAwdlTxQ - awdlTxTail) % kAwdlTxQ;
     uint32_t scan = queued < budget ? queued : budget;
     uint32_t sent = 0;
     bool deferredAny = false;
+    uint32_t effCap = maxInflight ? maxInflight : txInflightMax;
     while (scan-- && awdlTxTail != awdlTxHead) {
+        if (txInFlight >= effCap) break;
         AwdlTxPkt &pkt = awdlTxQ[awdlTxTail];
         bool isMcast = mtkAwdlIsMcastFrame(pkt.buf, pkt.len);
+        if (inRoc && !peerCanTx) {
+            awdlSlotPause++;
+            break;
+        }
+        if (inRoc && !isMcast && remMs <= kMtkAwdlRocTxGuardMs) {
+            awdlTailHold++;
+            break;
+        }
         if (inRoc && isMcast && !mtkAwdlMcastCanTxInRoc(remMs, pkt.ch, curCh, awdlPeerSchedValid)) {
             deferredAny = true;
             uint32_t curQueued = (awdlTxHead + kAwdlTxQ - awdlTxTail) % kAwdlTxQ;
@@ -1421,7 +1670,7 @@ uint32_t WTLWireless::awdlDrainTxQ(uint32_t budget, int32_t remMs, uint8_t curCh
                 continue;
             }
         }
-        if (!awdlTxRaw(pkt.buf, pkt.len, false)) break;
+        if (!awdlTxRaw(pkt.buf, pkt.len, false, false)) break;
         if (isMcast) {
             awdlMcastTxCount++;
             awdlMcastRetry.arm(pkt.buf, pkt.len, curCh, ticks);
@@ -1429,6 +1678,7 @@ uint32_t WTLWireless::awdlDrainTxQ(uint32_t budget, int32_t remMs, uint8_t curCh
         awdlTxTail = (awdlTxTail + 1u) % kAwdlTxQ;
         sent++;
     }
+    if (sent > 0 && kick) txKick();
     if (deferredAny && !awdlRocDeferCounted) {
         awdlRocDeferCounted = true;
         awdlMcastDeferCount++;
@@ -1492,15 +1742,17 @@ void WTLWireless::awdlService() {
         // WM MCU only forwards broadcast 0xd0 Vendor Action frames (PSF/MIF) while UNI_SNIFFER==1.
         // Idle: 180 ms sniffer ON / 120 ms OFF for instant discovery.
         // Active transfer: sniffer OFF continuously (brief 80 ms pulse every 1.5 s when TX queue is empty).
-        bool da = awdlLastTxDataTick && (int32_t)(ticks - awdlLastTxDataTick) < 2500;
-        if (awdlTxTail != awdlTxHead) {
+        bool da = awdlBurst.isBulkActive(ticks);
+        if (awdlTxQ && awdlTxTail != awdlTxHead) {
             if (awdlSnifferOn) awdlSetSniffer(false);
-            uint32_t budget = 64;
+            uint32_t budget = 256, sent = 0;
             while (budget-- && awdlTxTail != awdlTxHead) {
                 AwdlTxPkt &pkt = awdlTxQ[awdlTxTail];
-                if (!awdlTxRaw(pkt.buf, pkt.len, false)) break;
+                if (!awdlTxRaw(pkt.buf, pkt.len, false, false)) break;
                 awdlTxTail = (awdlTxTail + 1) % kAwdlTxQ;
+                sent++;
             }
+            if (sent > 0) txKick();
             return;
         }
         uint32_t phase = da ? (ticks % 1500u) : (ticks % 300u);
@@ -1542,14 +1794,28 @@ void WTLWireless::awdlService() {
     }
 
     uint64_t nowUs = awdlCoreNowUs();
-    bool dataActive = awdlLastTxDataTick && (int32_t)(ticks - awdlLastTxDataTick) < 2500;
+    bool dataActive = awdlBurst.isBulkActive(ticks);
+    if (dataActive && (int32_t)(ticks - awdlWtblCheckTick) >= 100) {
+        awdlWtblCheckTick = ticks;
+        awdlEnsureWtblSeeded(true);
+    }
 
     // Transmit queued AWDL Action + Data frames while on an AWDL ROC window.
-    // CRITICAL: Wait until awdlPeerTxReadyUs (peer's exact EAW start + 2 ms!) before firing Action + Data
-    // with UNI_SNIFFER == 0, retransmit multicast (mDNS) once 12 ms later inside the same AW, then arm
-    // UNI_SNIFFER = 1 after TX finishes so we catch peer PSF/MIF frames without aborting our TX!
+    // During active AirDrop (`dataActive`), we hold a continuous 1500 ms ch-149 ROC and gate TX in real time
+    // to the peer's exact ch-149 slots with 2-tier tapering (`tierCap`) + zero-inflight home yield!
     if (awdlRocActive) {
         int32_t remMs = (int32_t)(awdlRocEndAt - ticks);
+        bool schedFresh = awdlPeerSchedValid && nowUs >= awdlPeerHeardUs &&
+                          (nowUs - awdlPeerHeardUs) < kMtkAwdlPeerSchedFreshUs && awdlPeerEawUs != 0;
+        bool peerRawOnCh = false;
+        uint64_t peerRemUs = schedFresh ? mtkAwdlPeerChanRemUs(awdlPeerSchedValid, nowUs, awdlPeerHeardUs,
+                                                               awdlPeerEndUs, awdlPeerEawUs, awdlPeerAnchorEaw,
+                                                               awdlPeerSlots, awdlRocCh, &peerRawOnCh)
+                                        : 0ULL;
+        bool peerOnRoc = !dataActive || !schedFresh || (peerRemUs > kMtkAwdlPeerSlotGuardUs);
+        uint64_t rocRemUs = (remMs > 0) ? (uint64_t)remMs * 1000ULL : 0ULL;
+        uint64_t effRemUs = (dataActive && schedFresh) ? (peerRemUs < rocRemUs ? peerRemUs : rocRemUs) : rocRemUs;
+        uint32_t tierCap = dataActive ? mtkAwdlTierInflightCap(effRemUs, txInflightMax) : txInflightMax;
         if (awdlRocJustGranted) {
             awdlRocJustGranted = false;
             awdlRocTxDone = false;
@@ -1558,13 +1824,11 @@ void WTLWireless::awdlService() {
             awdlSniffOffAt = 0;
             awdlMcastRetry.clear();
             if (awdlSnifferOn) awdlSetSniffer(false);
+            if (dataActive) awdlEnsureWtblSeeded(true);
             if (mmio && chipConfirmed) {
                 rmw(rmacBase(0), 1u << 18, 1u << 1); // DROP_OTHER_UC=0, DROP_FCSFAIL=1
                 awdlRfcrVal = rr(rmacBase(0));
             }
-            // Unaligned idle alternating pure-listen window: when no peer schedule is known yet,
-            // arm sniffer immediately on alternating windows to catch a peer's t=0 ms PSF/MIF.
-            // Once a peer is locked (awdlPeerSchedValid), always send our MIF/PSF at peer EAW+2ms first!
             if (!dataActive && !awdlPeerSchedValid && awdlTxTail == awdlTxHead && ((awdlSniffCycle++ & 1u) == 1u)) {
                 awdlRocTxDone = true;
                 awdlSetSniffer(true);
@@ -1575,30 +1839,48 @@ void WTLWireless::awdlService() {
                 return;
             }
         }
+        // Yield a continuous Data ROC cleanly back to en0 home channel ONLY once AWDL hardware WMM1 has drained
+        // (`awdlTxInFlight == 0`) or peer has left ch 149, on either a long off-channel gap (>= leadMs + 50 ms)
+        // or near the end of our 1500 ms ROC window so en0 refreshes at ZERO missed ch-149 slots!
+        uint64_t nextGapUs = (!peerOnRoc && schedFresh)
+                                 ? mtkAwdlPeerNextGapUs(awdlPeerSchedValid, nowUs, awdlPeerHeardUs, awdlPeerEndUs,
+                                                        awdlPeerEawUs, awdlPeerAnchorEaw, awdlPeerSlots, awdlRocCh)
+                                 : 0ULL;
+        if (awdlRocTxDone && mtkAwdlShouldYieldRocForHome(dataActive, remMs, schedFresh, peerOnRoc, awdlTxInFlight,
+                                                          peerRawOnCh, nextGapUs, awdlRocLeadMs)) {
+            awdlYieldHome++;
+            awdlRocAbort();
+            return;
+        }
         if (!awdlRocTxDone) {
             if (awdlPeerTxReadyUs && nowUs < awdlPeerTxReadyUs) return;
             awdlRocTxDone = true;
             bool sentAny = false;
-            if (awdlActReady && awdlActLen >= 40) {
-                if (awdlTxRaw(awdlActBuf, awdlActLen, true)) { awdlActReady = false; sentAny = true; }
+            if (peerOnRoc && awdlActReady && awdlActLen >= 40) {
+                if (awdlTxRaw(awdlActBuf, awdlActLen, true)) {
+                    awdlActReady = false;
+                    awdlLastActTxTick = ticks;
+                    sentAny = true;
+                }
             }
             // Negotiate TX Block-Ack (64-frame VHT A-MPDU) once unicast traffic starts flowing!
-            if (awdlAllowTxBa() && awdlPeerStaActive && awdlTxUniCount >= 32 && awdlTxBaRetries < 4 &&
+            if (peerOnRoc && awdlAllowTxBa() && awdlPeerStaActive && awdlTxUniCount >= 32 && awdlTxBaRetries < 4 &&
                 (awdlTxBaState == 0 || (awdlTxBaState == 1 && (int32_t)(ticks - awdlTxBaNextTick) >= 0))) {
                 awdlTxBaRequest();
             }
-            if (awdlDrainTxQ(128, remMs, awdlRocCh, true) > 0) sentAny = true;
-            // During active transfers, NEVER thrash UNI_SNIFFER on every window!
-            // Pulse sniffer for 25 ms only once every 16 active ROC windows (~6 s) to refresh peer sync.
-            bool wantSniff = !dataActive || ((awdlDataWinIdx++ % 16) == 0);
+            if (tierCap > 0 && awdlDrainTxQ(384, remMs, awdlRocCh, true, peerOnRoc, true, tierCap) > 0) sentAny = true;
+            // During active AirDrop (`dataActive`), NEVER toggle UNI_SNIFFER while peer schedule is fresh:
+            // live testing proved rxAct flows continuously with sniffer OFF, whereas UNI_SNIFFER=1 disrupts A-MPDU ACKs!
+            uint64_t heardAgeUs = (nowUs >= awdlPeerHeardUs) ? (nowUs - awdlPeerHeardUs) : kMtkAwdlPeerSchedFreshUs;
+            bool wantSniff = !dataActive || (!schedFresh) || (heardAgeUs >= 2200000ULL && awdlTxInFlight == 0);
             if (wantSniff) {
                 if (sentAny) {
-                    // Wait for over-the-air TX (+ optional 12 ms multicast retry) before arming sniffer
                     awdlSniffPending = true;
                     awdlSniffArmAt = ticks + (awdlMcastRetry.hasPending() ? 22u : 10u);
                 } else {
                     awdlSetSniffer(true);
-                    awdlSniffOffAt = dataActive ? (ticks + 25) : 0;
+                    awdlLastSniffTick = ticks;
+                    awdlSniffOffAt = dataActive ? (ticks + 20) : 0;
                     if (mmio && chipConfirmed) {
                         rmw(rmacBase(0), 1u << 18, 1u << 1);
                         awdlRfcrVal = rr(rmacBase(0));
@@ -1615,7 +1897,24 @@ void WTLWireless::awdlService() {
                 awdlRfcrVal = rr(rmacBase(0));
             }
         }
-        if (awdlMcastRetry.hasDue(ticks)) {
+        // Keep peer clock & Data-mode schedule fresh during long continuous ROCs: send fresh PSF/MIF when peer is on ch 149!
+        if (dataActive && peerOnRoc && !awdlSnifferOn && remMs > kMtkAwdlRocTxGuardMs &&
+            awdlActReady && awdlActLen >= 40 && (int32_t)(ticks - awdlLastActTxTick) >= 60) {
+            if (awdlTxRaw(awdlActBuf, awdlActLen, true)) {
+                awdlActReady = false;
+                awdlLastActTxTick = ticks;
+            }
+        }
+        // Emergency sniffer fallback ONLY if peer has been completely silent for >= 2.2 s AND WMM1 is idle!
+        if (dataActive && peerOnRoc && !awdlSnifferOn && !awdlSniffPending && awdlTxInFlight == 0 &&
+            (int32_t)(ticks - awdlLastSniffTick) >= 1000) {
+            uint64_t heardAgeUs = (nowUs >= awdlPeerHeardUs) ? (nowUs - awdlPeerHeardUs) : kMtkAwdlPeerSchedFreshUs;
+            if (!schedFresh || heardAgeUs >= 2200000ULL) {
+                awdlSniffPending = true;
+                awdlSniffArmAt = ticks + 15u;
+            }
+        }
+        if (awdlMcastRetry.hasDue(ticks) && peerOnRoc) {
             if (awdlSnifferOn) awdlSetSniffer(false);
             int idx;
             while ((idx = awdlMcastRetry.findDue(ticks)) >= 0) {
@@ -1629,23 +1928,24 @@ void WTLWireless::awdlService() {
                 awdlSniffArmAt = ticks + 8u;
             }
         }
-        if (awdlTxTail != awdlTxHead && awdlTxQHasSendable(remMs, awdlRocCh)) {
+        if (awdlTxTail != awdlTxHead && tierCap > 0 && awdlTxQHasSendable(remMs, awdlRocCh, peerOnRoc)) {
             awdlSniffPending = false;
             awdlSniffOffAt = 0;
             if (awdlSnifferOn) awdlSetSniffer(false);
-            if (awdlDrainTxQ(128, remMs, awdlRocCh, true) > 0 && awdlMcastRetry.hasPending() && !dataActive) {
+            if (awdlDrainTxQ(384, remMs, awdlRocCh, true, peerOnRoc, true, tierCap) > 0 && awdlMcastRetry.hasPending() && !dataActive) {
                 awdlSniffPending = true;
                 awdlSniffArmAt = ticks + 22u;
             }
         } else {
-            if (awdlTxTail != awdlTxHead && !awdlRocDeferCounted) {
+            if (awdlTxTail != awdlTxHead && peerOnRoc && !awdlRocDeferCounted) {
                 awdlRocDeferCounted = true;
                 awdlMcastDeferCount++;
             }
             if (awdlSniffPending && (int32_t)(ticks - awdlSniffArmAt) >= 0) {
                 awdlSniffPending = false;
                 awdlSetSniffer(true);
-                awdlSniffOffAt = dataActive ? (ticks + 25) : 0;
+                awdlLastSniffTick = ticks;
+                awdlSniffOffAt = dataActive ? (ticks + 20) : 0;
                 if (mmio && chipConfirmed) {
                     rmw(rmacBase(0), 1u << 18, 1u << 1);
                     awdlRfcrVal = rr(rmacBase(0));
@@ -1710,21 +2010,45 @@ void WTLWireless::awdlService() {
             unsigned run = 1u;
             while (run < maxRun && awdlPeerSlots[(curEaw + off + run) & 15u] == ch) run++;
             uint64_t slotDwellUs = (off == 0) ? (awdlPeerEawUs - intoUs) : awdlPeerEawUs;
-            uint32_t dwellMs = (uint32_t)((slotDwellUs + (uint64_t)(run - 1u) * awdlPeerEawUs + 16000ULL) / 1000ULL);
-            uint32_t maxDwell = dataActive ? 460u : 140u;
-            if (dwellMs < 75u) dwellMs = 75u;
-            if (dwellMs > maxDwell) dwellMs = maxDwell;
+            uint32_t dwellMs = mtkAwdlRocDwellMs(dataActive, slotDwellUs, run, awdlPeerEawUs);
 
             if (onHomeCh) {
+                // During active bulk AirDrop, look ahead for the next 5 GHz off-channel run (e.g. ch 149) so we
+                // pre-acquire ROC `leadMs` (~122 ms) early; idle discovery stays 100% pure baseline 08a7f78!
+                if (dataActive) {
+                    uint8_t nextCh = 0;
+                    unsigned nextOff = 0, nextRun = 0;
+                    uint64_t nextStartUs = 0, nextEndUs = 0;
+                    if (mtkAwdlFindLookaheadOffCh(curEaw, nowUs, intoUs, awdlPeerEawUs, awdlPeerSlots, tgtCh, leadUs,
+                                                  nextCh, nextOff, nextRun, nextStartUs, nextEndUs)) {
+                        uint32_t nextDwell = mtkAwdlRocDwellMs(true, awdlPeerEawUs, nextRun, awdlPeerEawUs);
+                        awdlPeerTxReadyUs = nextStartUs + 2000ULL;
+                        awdlPeerRunEndUs = 0;
+                        awdlPreReq++;
+                        awdlAlignHits++;
+                        int rc = awdlRocAcquire(nextCh, nextDwell);
+                        if (rc != 0) awdlRocNextAt = ticks + 10000;
+                        return;
+                    }
+                }
                 // Already on peer's channel: wait until peer's EAW slot actually starts (0 ms lead time)!
                 if (untilStartUs > 0) return;
                 if (awdlActReady && awdlActLen >= 40 && awdlTxRaw(awdlActBuf, awdlActLen, true)) awdlActReady = false;
-                awdlDrainTxQ(32, 65, ch, false);
-                awdlRocNextAt = ticks + 50;
+                // Only drain BSS1 (RLM=149) data directly on home channel when home AP IS on ch 149 (or idle discovery).
+                uint8_t bss1Ch = (awdlCfg.sec_master_ch > 14) ? awdlCfg.sec_master_ch : 149u;
+                if (!dataActive || ch == bss1Ch || !awdlVifActive || awdlRocUseBss0) {
+                    uint32_t homeBudget = 32, homeNextMs = 50;
+                    mtkAwdlHomeChBurstParams(dataActive, homeBudget, homeNextMs);
+                    awdlDrainTxQ(homeBudget, 65, ch, false, true);
+                    awdlRocNextAt = ticks + homeNextMs;
+                } else {
+                    awdlRocNextAt = ticks + 2u;
+                }
                 return;
             }
 
             awdlPeerTxReadyUs = (off == 0) ? nowUs : (slotStartUs + 2000ULL);
+            awdlPeerRunEndUs = 0ULL; // Never clamp idle/data ROCs on grant jitter (keeps >=26 ms mcast discovery intact!)
             awdlAlignHits++;
             int rc = awdlRocAcquire(ch, dwellMs);
             if (rc != 0) {
@@ -1742,6 +2066,7 @@ void WTLWireless::awdlService() {
         return;
     }
     awdlPeerTxReadyUs = 0;
+    awdlPeerRunEndUs = 0;
     uint8_t ch5 = 149, ch2 = 6;
     if (awdlCfg.master_ch > 14 && validAwdlChannel(awdlCfg.master_ch)) ch5 = awdlCfg.master_ch;
     else if (awdlCfg.sec_master_ch > 14 && validAwdlChannel(awdlCfg.sec_master_ch)) ch5 = awdlCfg.sec_master_ch;
@@ -1750,7 +2075,7 @@ void WTLWireless::awdlService() {
 
     uint32_t slot = awdlSlotIdx++ % 5;
     uint8_t nextCh = (slot == 4) ? ch2 : ch5;
-    if (awdlTxTail != awdlTxHead && validAwdlChannel(awdlTxQ[awdlTxTail].ch)) {
+    if (awdlTxQ && awdlTxTail != awdlTxHead && validAwdlChannel(awdlTxQ[awdlTxTail].ch)) {
         nextCh = awdlTxQ[awdlTxTail].ch;
     }
 
@@ -1811,13 +2136,42 @@ void WTLWireless::publishAwdl() {
     }
     if (awdlTxsPeerCount) {
         uint32_t rate = awdlTxsPeerLast[0] & 0x3fff;
-        char ptx[160];
-        snprintf(ptx, sizeof(ptx), "n %u ackerr %u mode %u mcs %u nss %u bw %u tries %u w0 %08x w5 %08x",
+        char ptx[200];
+        snprintf(ptx, sizeof(ptx),
+                 "n %u ackerr %u mode %u mcs %u nss %u bw %u tries %u vht %u ht %u ofdm %u bw80 %u w0 %08x w5 %08x",
                  awdlTxsPeerCount, awdlTxsPeerAckErr,
                  (rate >> 6) & 0xf, rate & 0x3f, ((rate >> 10) & 0xf) + 1,
                  (awdlTxsPeerLast[0] >> 29) & 7, (awdlTxsPeerLast[5] >> 25) & 0x1f,
+                 awdlTxsPeerVht, awdlTxsPeerHt, awdlTxsPeerOfdm, awdlTxsPeerBw80,
                  awdlTxsPeerLast[0], awdlTxsPeerLast[5]);
         setProperty("MtkAwdlPeerTxs", ptx);
+    }
+    if (awdlHomeFastTx || awdlBatchCalls || awdlPeerStaActive) {
+        char pf[256];
+        snprintf(pf, sizeof(pf),
+                 "homeFast %u batches %u inD %u pre %u clamp %u thold %u spause %u yield %u fail %u/%u peerBss %d wtblB %08x wtblA %08x w9 %08x seed %u rev %u/%u",
+                 awdlHomeFastTx, awdlBatchCalls, awdlTxQDrainInline, awdlPreReq, awdlRocClamped, awdlTailHold,
+                 awdlSlotPause, awdlYieldHome, awdlTxFailed, en0TxFailed, awdlPeerBssRc, awdlWtblBefore,
+                 awdlWtblAfter, awdlWtbl9After, awdlWtblSeeded ? 1u : 0u, awdlWtblReverts, awdlWtbl9Reverts);
+        setProperty("MtkAwdlPerf", pf);
+    }
+    if (mmio && chipConfirmed && (linkUp || awdlPeerStaActive)) {
+        wr(WTBLON_TOP_WDUCR, 0); // Group 0 covers WCID 0..127 (en0=1, awdl0=2)
+        auto rdDw = [this](uint16_t wcid, uint8_t dw) -> uint32_t {
+            return rr(WTBL_LMAC_BASE | (((uint32_t)wcid & 0x7fu) << 8) | (((uint32_t)dw & 0x3fu) << 2));
+        };
+        char wt[220];
+        snprintf(wt, sizeof(wt),
+                 "w1[%08x %08x %08x %08x %08x %08x] w2[%08x %08x %08x %08x %08x %08x]",
+                 rdDw(1, 5), rdDw(1, 6), rdDw(1, 10), rdDw(1, 11), rdDw(1, 12), rdDw(1, 13),
+                 rdDw(2, 5), rdDw(2, 6), rdDw(2, 10), rdDw(2, 11), rdDw(2, 12), rdDw(2, 13));
+        setProperty("MtkAwdlWtbl", wt);
+        char wt2[220];
+        snprintf(wt2, sizeof(wt2),
+                 "w1[%08x %08x %08x %08x %08x %08x] w2[%08x %08x %08x %08x %08x %08x]",
+                 rdDw(1, 2), rdDw(1, 3), rdDw(1, 4), rdDw(1, 7), rdDw(1, 8), rdDw(1, 9),
+                 rdDw(2, 2), rdDw(2, 3), rdDw(2, 4), rdDw(2, 7), rdDw(2, 8), rdDw(2, 9));
+        setProperty("MtkAwdlWtbl2", wt2);
     }
     if (awdlRxBaSessions || awdlTxBaSessions || awdlTxBaState) {
         char ba[128];

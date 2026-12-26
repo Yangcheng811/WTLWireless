@@ -18,10 +18,10 @@ extern "C" void *wtlSkywalkGetPeerManager(void *iface) __asm__("__ZN23IO80211Sky
 extern const uintptr_t wtlAwdlPeerManagerVtable[] __asm__("__ZTV22IO80211AWDLPeerManager");
 
 namespace {
-constexpr uint32_t kAwdlTxPoolPackets = 512;
-constexpr uint32_t kAwdlRxPoolPackets = 128;
+constexpr uint32_t kAwdlTxPoolPackets = 1024;
+constexpr uint32_t kAwdlRxPoolPackets = 512;
 constexpr uint32_t kAwdlBufferSize = 2048;
-constexpr uint32_t kAwdlQueueCap = 64;
+constexpr uint32_t kAwdlQueueCap = 256;
 
 // Apple 802.11 channel flags
 constexpr uint32_t kChanFlag20MHz = 0x0002;
@@ -174,6 +174,21 @@ IOReturn WTLWirelessAWDLIf::gatedTxData(OSObject *owner, void *buf, void *len, v
     return kIOReturnSuccess;
 }
 
+IOReturn WTLWirelessAWDLIf::gatedTxDataBatch(OSObject *owner, void *items, void *count, void *, void *) {
+    auto *self = static_cast<WTLWirelessAWDLIf *>(owner);
+    auto *arr = static_cast<mtk_awdl_tx_item *>(items);
+    uint32_t n = (uint32_t)(uintptr_t)count;
+    if (!self || !self->awdlOps || !self->core || !arr || !n) return kIOReturnError;
+    if (self->awdlOps->size >= sizeof(mtk_awdl_ops) && self->awdlOps->tx_data_batch) {
+        self->awdlOps->tx_data_batch(self->core, arr, n);
+    } else {
+        for (uint32_t i = 0; i < n; i++) {
+            arr[i].rc = self->awdlOps->tx_data(self->core, arr[i].frame, arr[i].len, arr[i].channel);
+        }
+    }
+    return kIOReturnSuccess;
+}
+
 void WTLWirelessAWDLIf::pushCoreConfig() {
     if (!coreBound || !awdlOps || !core || !coreLoop) return;
     mtk_awdl_config cfg = {};
@@ -224,7 +239,7 @@ uint32_t WTLWirelessAWDLIf::txSubAction(OSObject *owner, IOSkywalkTxSubmissionQu
     auto *self = OSDynamicCast(WTLWirelessAWDLIf, owner);
     if (!self || !pkts || !count) return 0;
     self->txSubCount += count;
-    if (!self->syncEnabled || !self->coreBound || !self->awdlOps || !self->coreLoop || !self->txFrameBuf) {
+    if (!self->syncEnabled || !self->coreBound || !self->awdlOps || !self->coreLoop || !self->txBatchBuf) {
         // Never return 0 permanently on Skywalk TxSubmissionQueue (legacyDequeue stops retrying on 0):
         // drop and complete offered packets cleanly while AWDL is not ready.
         uint32_t used = 0;
@@ -236,7 +251,20 @@ uint32_t WTLWirelessAWDLIf::txSubAction(OSObject *owner, IOSkywalkTxSubmissionQu
         return used;
     }
 
+    uint8_t ch = (self->secMasterCh > 14) ? (uint8_t)(self->secMasterCh & 0xff)
+                                          : (self->masterCh ? (uint8_t)(self->masterCh & 0xff) : 149);
     uint32_t used = 0;
+    uint32_t batchCount = 0;
+    auto flushBatch = [&]() {
+        if (!batchCount) return;
+        self->coreLoop->runAction(gatedTxDataBatch, self, self->txBatchItems, (void *)(uintptr_t)batchCount);
+        for (uint32_t i = 0; i < batchCount; i++) {
+            if (self->txBatchItems[i].rc == MTK_TX_OK) self->txDataSent++;
+            else self->txDataDropped++;
+        }
+        batchCount = 0;
+    };
+
     for (; used < count && self->pendingTxCount < kPendingTxMax; used++) {
         IOSkywalkPacket *p = pkts[used];
         if (!p) break;
@@ -265,7 +293,7 @@ uint32_t WTLWirelessAWDLIf::txSubAction(OSObject *owner, IOSkywalkTxSubmissionQu
             self->pendingTx[self->pendingTxCount++] = p;
             continue;
         }
-        uint8_t *f = self->txFrameBuf;
+        uint8_t *f = self->txBatchBuf + batchCount * 1600u;
         bzero(f, macHdrLen);
         f[0] = isUnicast ? 0x88 : 0x08;                 // QoS Data (TID 0, VHT/HT MCS) for unicast; non-QoS 0x08 for multicast mDNS
         f[1] = 0x00;                                    // ToDS=0, FromDS=0, Unprotected
@@ -288,16 +316,21 @@ uint32_t WTLWirelessAWDLIf::txSubAction(OSObject *owner, IOSkywalkTxSubmissionQu
         memcpy(p16 + 16, eth + 14, ipLen);
         fixIpv6L4Checksum(p16 + 16, ipLen);
 
-        int rc = MTK_TX_DROPPED;
-        uint8_t ch = (self->secMasterCh > 14) ? (uint8_t)(self->secMasterCh & 0xff)
-                                              : (self->masterCh ? (uint8_t)(self->masterCh & 0xff) : 149);
-        self->coreLoop->runAction(gatedTxData, self, f, (void *)(uintptr_t)(macHdrLen + 16 + ipLen), (void *)(uintptr_t)ch, &rc);
-        // Never break/return 0 on MTK_TX_STALL: Skywalk legacyDequeue stops calling txSubAction forever if 0 is returned!
-        if (rc == MTK_TX_OK) self->txDataSent++;
-        else self->txDataDropped++;
+        mtk_awdl_tx_item &it = self->txBatchItems[batchCount++];
+        it.frame = f;
+        it.len = macHdrLen + 16 + ipLen;
+        it.channel = ch;
+        it.rc = MTK_TX_DROPPED;
         self->pendingTx[self->pendingTxCount++] = p;
-        if (self->pendingTxCount >= 16) self->completeTx();
+        if (batchCount >= kTxBatchMax) {
+            flushBatch();
+            self->completeTx();
+        }
     }
+    flushBatch();
+    if (self->pendingTxCount) self->completeTx();
+    // Deliver any iPhone QUIC ACKs just pulled by core pollRx() without waiting 1 ms for awdlTimer!
+    if (self->rxDataHead != self->rxDataTail) self->drainRxData();
     return used;
 }
 
@@ -306,8 +339,14 @@ uint32_t WTLWirelessAWDLIf::rxSubAction(OSObject *, IOSkywalkRxSubmissionQueue *
 }
 
 void WTLWirelessAWDLIf::completeTx() {
+    if (!pendingTxCount || !txComp) return;
+    if (txComp->enqueuePackets(pendingTx, pendingTxCount, 0) == kIOReturnSuccess) {
+        txDataCompleted += pendingTxCount;
+        pendingTxCount = 0;
+        return;
+    }
     uint32_t done = 0;
-    while (done < pendingTxCount && txComp) {
+    while (done < pendingTxCount) {
         if (txComp->enqueuePackets(&pendingTx[done], 1, 0) != kIOReturnSuccess) break;
         done++;
     }
@@ -492,6 +531,27 @@ void WTLWirelessAWDLIf::drainRxData() {
     if (!rxLock || !rxDataRing || !rxPool || !rxComp) return;
     static const uint8_t kOuterLlc[6] = {0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00};
     static const uint8_t kAwdlLlc[8]  = {0xaa, 0xaa, 0x03, 0x00, 0x17, 0xf2, 0x08, 0x00};
+    static constexpr uint32_t kRxBatchMax = 64;
+    IOSkywalkPacket *rxBatch[kRxBatchMax];
+    uint32_t rxBatchN = 0;
+
+    auto flushRxBatch = [&]() {
+        if (!rxBatchN) return;
+        if (rxComp->enqueuePackets(rxBatch, rxBatchN, 0) == kIOReturnSuccess) {
+            rxDataDelivered += rxBatchN;
+            rxBatchN = 0;
+            return;
+        }
+        for (uint32_t i = 0; i < rxBatchN; i++) {
+            if (rxComp->enqueuePackets(&rxBatch[i], 1, 0) == kIOReturnSuccess) {
+                rxDataDelivered++;
+            } else {
+                rxPool->deallocatePacket(rxBatch[i]);
+                rxDataDrop++;
+            }
+        }
+        rxBatchN = 0;
+    };
 
     for (uint32_t n = 0; n < kRxDataRing; n++) {
         RxDataSlot s;
@@ -572,12 +632,18 @@ void WTLWirelessAWDLIf::drainRxData() {
                 else if (r == kIOReturnSuccess && (f[4] & 1)) r = np->setIsLinkMulticast(true);
                 if (r == kIOReturnSuccess) r = np->setRxChecksumInfo(0, 0);
             }
-            if (r == kIOReturnSuccess) { failStep = "enqueue"; r = rxComp->enqueuePackets(&p, 1, 0); }
-            if (r != kIOReturnSuccess) rxPool->deallocatePacket(p);
+            if (r == kIOReturnSuccess) {
+                rxBatch[rxBatchN++] = p;
+                if (rxBatchN >= kRxBatchMax) flushRxBatch();
+            } else {
+                rxPool->deallocatePacket(p);
+                noteDrop(failStep, r);
+            }
+        } else {
+            noteDrop(failStep, r);
         }
-        if (r == kIOReturnSuccess && p) rxDataDelivered++;
-        else noteDrop(failStep, r);
     }
+    flushRxBatch();
 }
 
 uint32_t WTLWirelessAWDLIf::buildActionFrame(bool isMif, uint8_t *out, uint32_t cap) {
@@ -966,15 +1032,15 @@ void WTLWirelessAWDLIf::onTick() {
     drainRxAction();
     drainRxData();
     if (txDataSent != prevTx || rxDataDelivered != prevRx || pendingTxCount != 0) lastActiveTick = tickCount;
-    bool fast = lastActiveTick && (tickCount - lastActiveTick) < 250;
-    if (awdlTimer) awdlTimer->setTimeoutMS(fast ? 2 : 16);
+    bool fast = lastActiveTick && (tickCount - lastActiveTick) < 500;
+    if (awdlTimer) awdlTimer->setTimeoutMS(fast ? 1 : 16);
     bumpPeerManagerDataStats();
     postAwStartIfDue();
-    uint32_t actDiv = fast ? 48 : 6;
+    uint32_t actDiv = fast ? 96 : 6;
     if (syncEnabled && (tickCount % actDiv) == 0) {
         sendPeriodicAction();
     }
-    uint32_t pubDiv = fast ? 480 : 60;
+    uint32_t pubDiv = fast ? 960 : 60;
     if ((tickCount % pubDiv) == 0) {
         char s[192];
         snprintf(s, sizeof(s), "mgmtSub %u mgmtDrop %u svc %u/%u awStart %u txAct %u txData %u/%u comp %u rxData %u drop %u",
@@ -1026,10 +1092,10 @@ IOReturn WTLWirelessAWDLIf::initializeNetwork(WTLWirelessNative *controller, IOW
     rxActRing = static_cast<RxActSlot *>(IOMallocZero(sizeof(RxActSlot) * kRxActRing));
     rxDataRing = static_cast<RxDataSlot *>(IOMallocZero(sizeof(RxDataSlot) * kRxDataRing));
     actFrameBuf = static_cast<uint8_t *>(IOMallocZero(1536));
-    txFrameBuf = static_cast<uint8_t *>(IOMallocZero(1600));
+    txBatchBuf = static_cast<uint8_t *>(IOMallocZero(kTxBatchMax * 1600));
     svcMergeBuf = static_cast<uint8_t *>(IOMallocZero(1600));
     svcCache = static_cast<SvcCache *>(IOMallocZero(sizeof(SvcCache)));
-    if (!rxLock || !rxActRing || !rxDataRing || !actFrameBuf || !txFrameBuf || !svcMergeBuf || !svcCache) {
+    if (!rxLock || !rxActRing || !rxDataRing || !actFrameBuf || !txBatchBuf || !svcMergeBuf || !svcCache) {
         stage("alloc-failed");
         stop(controller);
         return kIOReturnNoMemory;
@@ -1183,7 +1249,7 @@ void WTLWirelessAWDLIf::releaseNetworkResources() {
     if (rxActRing) { IOFree(rxActRing, sizeof(RxActSlot) * kRxActRing); rxActRing = nullptr; }
     if (rxDataRing) { IOFree(rxDataRing, sizeof(RxDataSlot) * kRxDataRing); rxDataRing = nullptr; }
     if (actFrameBuf) { IOFree(actFrameBuf, 1536); actFrameBuf = nullptr; }
-    if (txFrameBuf) { IOFree(txFrameBuf, 1600); txFrameBuf = nullptr; }
+    if (txBatchBuf) { IOFree(txBatchBuf, kTxBatchMax * 1600); txBatchBuf = nullptr; }
     if (svcMergeBuf) { IOFree(svcMergeBuf, 1600); svcMergeBuf = nullptr; }
     if (svcCache) { IOFree(svcCache, sizeof(SvcCache)); svcCache = nullptr; }
     if (rxLock) { IOLockFree(rxLock); rxLock = nullptr; }

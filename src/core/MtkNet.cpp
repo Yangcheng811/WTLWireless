@@ -36,7 +36,7 @@ constexpr uint8_t LMAC_AC_BE = 1;
 constexpr uint8_t RATE_IDX_OFDM6 = 18, RATE_IDX_OFDM12 = 20, RATE_IDX_OFDM24 = 22;
 constexpr uint32_t DMA_CTL_LAST_SEC0 = 1u << 30;
 constexpr uint32_t TICK_US = 1000;
-constexpr uint32_t TX_LOST_TICKS = 500;
+constexpr uint32_t TX_LOST_TICKS = 2500;
 constexpr uint64_t LINK_SPEED = 54000000ULL;    // what en1 reports while associated (0.5.0 on)
 constexpr uint32_t REJOIN_DELAY_TICKS = 500;
 
@@ -70,6 +70,10 @@ bool WTLWireless::txSlotReady(bool force) {
 void WTLWireless::txRelease(uint16_t slot) {
     if (!txBusy[slot]) return;
     txBusy[slot] = false;
+    if (txIsAwdl[slot]) {
+        txIsAwdl[slot] = false;
+        if (awdlTxInFlight) awdlTxInFlight--;
+    }
     if (txInFlight) txInFlight--;
 }
 
@@ -86,7 +90,7 @@ void WTLWireless::txSweep() {
 // rate 0 = no FIXED_RATE (firmware rate control from STA_REC_RA); protect = TXD3 PROTECT_FRAME (hardware CCMP
 // with the installed key, the frame carries FC Protected)
 void WTLWireless::txQueue(uint32_t flen, uint8_t qIdx, uint8_t ftype, uint8_t stype, uint8_t rate, bool mcast, bool status,
-                      uint32_t hdrLen, uint8_t tid, bool protect, uint16_t wcid, uint8_t omac) {
+                      uint32_t hdrLen, uint8_t tid, bool protect, uint16_t wcid, uint8_t omac, bool kick) {
     uint16_t slot = txData.head;
     uint8_t *w = txData.bufs.va + slot * txData.bufSize;
     uint32_t pa = txData.bufs.iova + slot * txData.bufSize;
@@ -102,15 +106,16 @@ void WTLWireless::txQueue(uint32_t flen, uint8_t qIdx, uint8_t ftype, uint8_t st
     put16(w + 32, (uint16_t)(slot | 0x8000));                                     // txp.msdu_id[0] = token | VALID
     put32(w + 40, pa + 128);                                                      // txp.ptr[0].buf0
     put16(w + 44, (uint16_t)(flen | 0x8000));                                     // len0 | LAST
-    txData.bufs.toDevice();
     volatile uint32_t *d = desc(txData, slot);
     d[0] = pa;
     d[2] = 0;
     d[3] = 0;
     d[1] = (64u << 16) | DMA_CTL_LAST_SEC0;                                       // SD_LEN0 = TXD + txp
     txBusy[slot] = true;
+    txIsAwdl[slot] = (wcid != AP_WCID);
     txBusyAt[slot] = ticks;
     txInFlight++;
+    if (txIsAwdl[slot]) awdlTxInFlight++;
     if (wcid == AP_WCID) {
         txQueued++;
         lastEn0TxTick = ticks;
@@ -118,6 +123,11 @@ void WTLWireless::txQueue(uint32_t flen, uint8_t qIdx, uint8_t ftype, uint8_t st
     }
     if (txInFlight > txInFlightPeak) txInFlightPeak = txInFlight;
     txData.head = (uint16_t)((slot + 1) % txData.n);
+    if (kick) txKick();
+}
+
+void WTLWireless::txKick() {
+    txData.bufs.toDevice();
     rawWrite(txData.regs + 8, txData.head);
 }
 
@@ -141,11 +151,13 @@ void WTLWireless::txFree(const uint8_t *p, uint32_t len) {
     txFreeEvents++;
     if (len < 8 || ((le32(p + 4) >> 16) & 0xf) < 4) { txFreeBadVer++; return; }
     uint32_t total = (le32(p) >> 16) & 0x3ff, count = 0;
+    bool hdrErr = false;
     for (uint32_t o = 8; o + 4 <= len && count < total; o += 4) {
         uint32_t info = le32(p + o);
         if (info & (1u << 31)) continue;                          // new WLAN_ID pair
         if (info & (1u << 30)) {                                  // header: tx count / status
-            if ((info >> 28) & 3) { txFailed++; tfStatErr++; }
+            hdrErr = ((info >> 28) & 3) != 0;
+            if (hdrErr) { txFailed++; tfStatErr++; }
             tfHeaders++;
             tfAttempts += (info >> 24) & 0xf;
             continue;
@@ -155,6 +167,10 @@ void WTLWireless::txFree(const uint8_t *p, uint32_t len) {
             if (id == 0x7fff) continue;
             count++;
             if (id < txData.n && txBusy[id]) {
+                if (hdrErr) {
+                    if (txIsAwdl[id]) awdlTxFailed++;
+                    else en0TxFailed++;
+                }
                 txRelease((uint16_t)id);
                 txFreed++;
             }
@@ -348,10 +364,23 @@ void WTLWireless::txStatus(const uint8_t *p, uint32_t len) {
             uint32_t fmt = (w[0] >> 23) & 3;
             if (wcid == 2 && fmt == 0) {
                 awdlTxsPeerCount++;
+                uint32_t prate = w[0] & 0x3fff;
+                uint32_t pmode = (prate >> 6) & 0xf;
+                uint32_t pbw = (w[0] >> 29) & 7;
+                if (pmode == 4) awdlTxsPeerVht++;
+                else if (pmode == 2 || pmode == 3) awdlTxsPeerHt++;
+                else awdlTxsPeerOfdm++;
+                if (pbw == 2) awdlTxsPeerBw80++;
                 if (w[0] & (7u << 16)) {
                     awdlTxsPeerAckErr++;
                     awdlTxsPeerConsecErr++;
-                    if (awdlUseWmm1 && awdlTxsPeerConsecErr >= 6) {
+                    if (awdlWtblSeeded && awdlTxsPeerConsecErr >= 6) {
+                        awdlWtblSeeded = false;
+                        awdlWtblFallback = true;
+                        awdlPeerStaPending = true;
+                        awdlTxsPeerConsecErr = 0;
+                        IOLog("WTLWirelessAWDL: seeded VHT LWTBL had 6 consecutive ACK errors, reverting to firmware RA\n");
+                    } else if (awdlUseWmm1 && awdlTxsPeerConsecErr >= 6) {
                         awdlUseWmm1 = false;
                         awdlTxsPeerConsecErr = 0;
                         IOLog("WTLWirelessAWDL: WMM1 AC_BE had 6 consecutive ACK errors, falling back to Q_IDX_MGMT (keeping 80 MHz)\n");
@@ -609,8 +638,9 @@ int WTLWireless::reload(const char *why) {
     joinTeardown(0);
     scanRunning = false;
     if (scanWasRunning && feScanDone && fe.ctx) feScanDone(fe.ctx, -1, 0);
-    for (uint16_t i = 0; i < txData.n; i++) txBusy[i] = false;
+    for (uint16_t i = 0; i < txData.n; i++) { txBusy[i] = false; txIsAwdl[i] = false; }
     txInFlight = 0;
+    awdlTxInFlight = 0;
     stallFreezeRx = false;
     fwOwn();
     int rc = drvOwn() > 0 ? hwStart() : -4;
@@ -663,7 +693,7 @@ void WTLWireless::tick() {
         fe.rx_flush(fe.ctx);
         rxQueued = false;
     }
-    if (txStalled && txSlotReady(false)) {
+    if (txStalled && !(awdlRocActive && awdlRocCh != tgtCh) && txSlotReady(false)) {
         txStalled = false;
         if (fe.tx_space) fe.tx_space(fe.ctx);
     }
@@ -707,7 +737,8 @@ void WTLWireless::tick() {
     if (amsduHead && ticks - amsduAt >= 10) amsduRelease();           // the last subframe never came
     if (ticks % 1000 == 0) bssAge();
     if (countryPending && ticks % 100 == 0) countryService();
-    txInflightMax = txBaState == 2 ? txCapBa : txCapNoBa;
+    bool awdlBurstActive = awdlTxBaState == 2 && awdlBurst.isBulkActive(ticks);
+    txInflightMax = awdlBurstActive ? 384u : ((txBaState == 2 || awdlTxBaState == 2) ? txCapBa : txCapNoBa);
     if (linkUp && portOpen && htActive && txBaOn && txPackets > 200 && (txBaState == 0 || (txBaState == 1 && txBaRequests < 4)) &&
         (int32_t)(ticks - txBaNextTick) >= 0)
         txBaRequest();
@@ -1310,7 +1341,9 @@ int WTLWireless::txFrame(const uint8_t *eh, uint32_t len, mbuf_t m, const uint8_
         txDrop++;
         return MTK_TX_DROPPED;
     }
-    if (!txSlotReady(false)) {
+    // While MT7925 is off-channel on an AWDL ROC, keep en0 packets safely in Skywalk's TX queue
+    // instead of letting them rot in WMM0, hit HW lifetime expiry, or collide with AWDL tokens!
+    if ((awdlRocActive && awdlRocCh != tgtCh) || !txSlotReady(false)) {
         txStall++;
         txStalled = true;
         return MTK_TX_STALL;

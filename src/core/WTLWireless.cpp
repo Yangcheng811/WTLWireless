@@ -344,6 +344,10 @@ void WTLWireless::free() {
             awdlRxBa[tid].slots = nullptr;
         }
     }
+    if (awdlTxQ) {
+        IOFree(awdlTxQ, sizeof(AwdlTxPkt) * kAwdlTxQ);
+        awdlTxQ = nullptr;
+    }
     OSSafeReleaseNULL(frontEnd);
     OSSafeReleaseNULL(workLoop);
     IOService::free();

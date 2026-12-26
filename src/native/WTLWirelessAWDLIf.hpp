@@ -110,6 +110,7 @@ private:
     static constexpr uint32_t kRxActRing = 32;
     static constexpr uint32_t kRxDataRing = 512;
     static constexpr uint32_t kPendingTxMax = 256;
+    static constexpr uint32_t kTxBatchMax = 128;
 
     static uint32_t txSubAction(OSObject *owner, IOSkywalkTxSubmissionQueue *q, IOSkywalkPacket *const *pkts, uint32_t count, void *ref);
     static uint32_t rxSubAction(OSObject *owner, IOSkywalkRxSubmissionQueue *q, IOSkywalkPacket *const *pkts, uint32_t count, void *ref);
@@ -119,6 +120,7 @@ private:
     static IOReturn gatedPushConfig(OSObject *owner, void *cfg, void *, void *, void *);
     static IOReturn gatedTxAction(OSObject *owner, void *buf, void *len, void *ch, void *);
     static IOReturn gatedTxData(OSObject *owner, void *buf, void *len, void *ch, void *resOut);
+    static IOReturn gatedTxDataBatch(OSObject *owner, void *items, void *count, void *, void *);
 
     void onTick();
     void pushCoreConfig();
@@ -155,7 +157,8 @@ private:
     RxDataSlot *rxDataRing = nullptr;
     uint32_t rxDataHead = 0, rxDataTail = 0;
     uint8_t *actFrameBuf = nullptr;
-    uint8_t *txFrameBuf = nullptr;
+    uint8_t *txBatchBuf = nullptr;
+    mtk_awdl_tx_item txBatchItems[kTxBatchMax] = {};
     uint8_t *svcMergeBuf = nullptr;
     // Per-peer TLV 0x02 Service Response cache (keyed by peer MAC + TLV 0x06 SUI) matching AWDLServiceMerge.hpp
     static constexpr uint32_t kSvcCacheBytes = 1536;
